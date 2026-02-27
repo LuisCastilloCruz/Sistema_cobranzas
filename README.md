@@ -1,4 +1,4 @@
-# Sistema de Cobranzas (OTV)
+# Sistema de Cobranzas 
 
 Sistema web para gestión de cuentas por cobrar: dashboard, vencimientos, vendedores, importación Excel, alertas y envío rápido por WhatsApp.
 
