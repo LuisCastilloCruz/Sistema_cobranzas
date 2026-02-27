@@ -1,0 +1,163 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../../node_modules/.prisma/client"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("PRISMA_DATABASE_URL")
+}
+
+model account_receivables {
+  id                    Int       @id @default(autoincrement())
+  client_id             Int?
+  condicion             String?   @db.VarChar(64)
+  banco                 String?   @db.VarChar(64)
+  nro_unico             String?   @db.VarChar(64)
+  nro_letra_factura     String?   @db.VarChar(64)
+  nombre_aceptante      String    @db.VarChar(255)
+  nombre_aceptante_norm String    @db.VarChar(255)
+  fecha_emision         DateTime? @db.Date
+  vencimiento           DateTime? @db.Date
+  moneda                String?   @db.VarChar(32)
+  importe               Decimal?  @db.Decimal(14, 2)
+  saldo                 Decimal?  @db.Decimal(14, 2)
+  estado                String?   @db.VarChar(64)
+  observaciones         String?
+  vendedores            String?   @db.VarChar(128)
+  created_at            DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at            DateTime  @default(now()) @db.Timestamptz(6)
+  clients               clients?  @relation(fields: [client_id], references: [id], onUpdate: NoAction)
+
+  @@index([banco], map: "ix_account_receivables_banco")
+  @@index([client_id], map: "ix_account_receivables_client_id")
+  @@index([condicion], map: "ix_account_receivables_condicion")
+  @@index([estado], map: "ix_account_receivables_estado")
+  @@index([fecha_emision], map: "ix_account_receivables_fecha_emision")
+  @@index([id], map: "ix_account_receivables_id")
+  @@index([moneda], map: "ix_account_receivables_moneda")
+  @@index([nombre_aceptante], map: "ix_account_receivables_nombre_aceptante")
+  @@index([nombre_aceptante_norm], map: "ix_account_receivables_nombre_aceptante_norm")
+  @@index([nro_letra_factura], map: "ix_account_receivables_nro_letra_factura")
+  @@index([nro_unico], map: "ix_account_receivables_nro_unico")
+  @@index([vencimiento], map: "ix_account_receivables_vencimiento")
+  @@index([vendedores], map: "ix_account_receivables_vendedores")
+  @@index([nombre_aceptante_norm], map: "ix_ar_aceptante_norm")
+  @@index([banco, vendedores], map: "ix_ar_banco_vendedor")
+  @@index([nro_unico, nro_letra_factura], map: "ix_ar_doc_keys")
+  @@index([vencimiento, estado], map: "ix_ar_vencimiento_estado")
+}
+
+model clients {
+  id                  Int                   @id @default(autoincrement())
+  code                String?               @db.VarChar(32)
+  razon_social        String                @db.VarChar(255)
+  razon_social_norm   String                @db.VarChar(255)
+  tipo_documento      String?               @db.VarChar(64)
+  ruc                 String?               @db.VarChar(32)
+  dni                 String?               @db.VarChar(32)
+  direccion           String?
+  telefono            String?               @db.VarChar(64)
+  fax                 String?               @db.VarChar(64)
+  email_raw           String?
+  emails              Json?
+  web                 String?               @db.VarChar(255)
+  cta_cte             String?               @db.VarChar(32)
+  banco               String?               @db.VarChar(64)
+  banco_desc          String?               @db.VarChar(255)
+  forma_pago          String?               @db.VarChar(64)
+  forma_pago_desc     String?               @db.VarChar(255)
+  vendedor            String?               @db.VarChar(64)
+  vendedor_desc       String?               @db.VarChar(255)
+  giro_negocio        String?               @db.VarChar(64)
+  giro_negocio_desc   String?               @db.VarChar(255)
+  tipo_precio         String?               @db.VarChar(64)
+  tipo_precio_desc    String?               @db.VarChar(255)
+  descuento           String?               @db.VarChar(32)
+  moneda_credito      String?               @db.VarChar(16)
+  moneda_nacional     String?               @db.VarChar(16)
+  moneda_extranjera   String?               @db.VarChar(16)
+  representante       String?               @db.VarChar(255)
+  transportista       String?               @db.VarChar(64)
+  transportista_desc  String?               @db.VarChar(255)
+  zona                String?               @db.VarChar(64)
+  zona_desc           String?               @db.VarChar(255)
+  auto_digemid        String?               @db.VarChar(64)
+  estado              String?               @db.VarChar(32)
+  fecha_estado        DateTime?             @db.Date
+  fecha_registro      DateTime?             @db.Date
+  distrito            String?               @db.VarChar(128)
+  provincia           String?               @db.VarChar(128)
+  departamento        String?               @db.VarChar(128)
+  fecha_ultima_venta  DateTime?             @db.Date
+  created_at          DateTime              @default(now()) @db.Timestamptz(6)
+  updated_at          DateTime              @default(now()) @db.Timestamptz(6)
+  account_receivables account_receivables[]
+
+  @@index([code], map: "ix_clients_code")
+  @@index([dni], map: "ix_clients_dni")
+  @@index([id], map: "ix_clients_id")
+  @@index([razon_social_norm], map: "ix_clients_razon_norm")
+  @@index([razon_social], map: "ix_clients_razon_social")
+  @@index([razon_social_norm], map: "ix_clients_razon_social_norm")
+  @@index([ruc], map: "ix_clients_ruc")
+  @@index([ruc, dni, code], map: "ix_clients_ruc_dni_code")
+}
+
+model users {
+  id              String   @id @db.VarChar
+  email           String   @unique(map: "ix_users_email") @db.VarChar
+  hashed_password String   @db.VarChar
+  role            String   @db.VarChar
+  is_active       Boolean?
+}
+
+model EmailSettings {
+  id                 String       @id @default(cuid())
+  userId             Int?         @unique
+  pop3Enabled        Boolean      @default(false)
+  pop3Host           String       @default("")
+  pop3Port           Int          @default(995)
+  pop3Username       String       @default("")
+  pop3PasswordEnc    String       @default("")
+  pop3PasswordIv     String       @default("")
+  pop3PasswordTag    String       @default("")
+  pop3Security       SecurityMode @default(SSL_TLS)
+  pop3AuthMethod     AuthMethod   @default(AUTO)
+  pop3TimeoutSeconds Int          @default(20)
+  pop3Notes          String       @default("")
+  smtpEnabled        Boolean      @default(true)
+  smtpHost           String       @default("")
+  smtpPort           Int          @default(587)
+  smtpUsername       String       @default("")
+  smtpPasswordEnc    String       @default("")
+  smtpPasswordIv     String       @default("")
+  smtpPasswordTag    String       @default("")
+  smtpSecurity       SecurityMode @default(STARTTLS)
+  smtpTimeoutSeconds Int          @default(20)
+  smtpFromName       String       @default("")
+  smtpFromEmail      String       @default("")
+  smtpReplyTo        String       @default("")
+  smtpNotes          String       @default("")
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+
+  @@index([userId])
+  @@map("email_settings")
+}
+
+enum SecurityMode {
+  NONE
+  SSL_TLS
+  STARTTLS
+
+  @@map("email_security_mode")
+}
+
+enum AuthMethod {
+  AUTO
+  PLAIN
+  LOGIN
+
+  @@map("email_auth_method")
+}

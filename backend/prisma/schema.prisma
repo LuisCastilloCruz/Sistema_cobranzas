@@ -1,0 +1,67 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../../node_modules/@prisma/client"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("PRISMA_DATABASE_URL")
+}
+
+enum SecurityMode {
+  NONE
+  SSL_TLS
+  STARTTLS
+
+  @@map("email_security_mode")
+}
+
+enum AuthMethod {
+  AUTO
+  PLAIN
+  LOGIN
+
+  @@map("email_auth_method")
+}
+
+model EmailSettings {
+  id     String @id @default(cuid())
+
+  // ID de tu tabla users existente (si tu users.id es int, OK)
+  userId Int? @unique
+
+  // POP3
+  pop3Enabled        Boolean      @default(false)
+  pop3Host           String       @default("")
+  pop3Port           Int          @default(995)
+  pop3Username       String       @default("")
+  pop3PasswordEnc    String       @default("")
+  pop3PasswordIv     String       @default("")
+  pop3PasswordTag    String       @default("")
+  pop3Security       SecurityMode @default(SSL_TLS)
+  pop3AuthMethod     AuthMethod   @default(AUTO)
+  pop3TimeoutSeconds Int          @default(20)
+  pop3Notes          String       @default("")
+
+  // SMTP
+  smtpEnabled        Boolean      @default(true)
+  smtpHost           String       @default("")
+  smtpPort           Int          @default(587)
+  smtpUsername       String       @default("")
+  smtpPasswordEnc    String       @default("")
+  smtpPasswordIv     String       @default("")
+  smtpPasswordTag    String       @default("")
+  smtpSecurity       SecurityMode @default(STARTTLS)
+  smtpTimeoutSeconds Int          @default(20)
+
+  smtpFromName       String @default("")
+  smtpFromEmail      String @default("")
+  smtpReplyTo        String @default("")
+  smtpNotes          String @default("")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("email_settings")
+  @@index([userId])
+}
