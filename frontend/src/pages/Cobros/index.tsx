@@ -6,6 +6,11 @@ import {
     Card,
     CardContent,
     CircularProgress,
+    Dialog,
+    DialogActions,
+    DialogContent,
+    DialogContentText,
+    DialogTitle,
     Divider,
     Stack,
     Typography,
@@ -19,11 +24,13 @@ import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
 import WhatsAppIcon from "@mui/icons-material/WhatsApp";
 import DownloadOutlinedIcon from "@mui/icons-material/DownloadOutlined";
 import FilterAltOutlinedIcon from "@mui/icons-material/FilterAltOutlined";
+import DeleteForeverOutlinedIcon from "@mui/icons-material/DeleteForeverOutlined";
+import EmailOutlinedIcon from "@mui/icons-material/EmailOutlined";
 
 import { useNavigate, useSearchParams } from "react-router-dom";
 
 import type { Account, Vendor } from "./types";
-import { fetchAccounts, fetchVendors } from "./api";
+import { fetchAccounts, fetchVendors, deleteAllAccounts } from "./api";
 import { computeDisplayStatus, fmtMoney, getBankColor, toISODate, toNumber, vendorFullName } from "./utils";
 import { openWhatsAppShare } from "./whatsapp";
 import { exportAccountsExcel } from "./excel";
@@ -35,6 +42,7 @@ import ViewDialog from "./components/ViewDialog";
 import EditDialog from "./components/EditDialog";
 import CreateDialog from "./components/CreateDialog";
 import ImportDialog from "./components/ImportDialog";
+import StatementDialog from "./components/StatementDialog";
 
 export default function AccountsReceivableList() {
     const nav = useNavigate();
@@ -47,6 +55,7 @@ export default function AccountsReceivableList() {
     const [rows, setRows] = useState<Account[]>([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string>("");
+    const [success, setSuccess] = useState<string>("");
 
     const [openFilters, setOpenFilters] = useState(false);
 
@@ -54,6 +63,10 @@ export default function AccountsReceivableList() {
     const [openEdit, setOpenEdit] = useState(false);
     const [openCreate, setOpenCreate] = useState(false);
     const [openImport, setOpenImport] = useState(false);
+    const [openStatement, setOpenStatement] = useState(false);
+
+    const [openDeleteAll, setOpenDeleteAll] = useState(false);
+    const [deletingAll, setDeletingAll] = useState(false);
 
     const [selected, setSelected] = useState<Account | null>(null);
 
@@ -101,6 +114,7 @@ export default function AccountsReceivableList() {
     async function fetchData() {
         setLoading(true);
         setError("");
+        setSuccess("");
 
         try {
             const arr = await fetchAccounts(filters);
@@ -113,13 +127,13 @@ export default function AccountsReceivableList() {
                         id: Number.isFinite(idNum) && idNum > 0 ? idNum : -(idx + 1),
                         vencimiento: toISODate(
                             r.vencimiento ??
-                            r.venc ??
-                            r.fecha_vencimiento ??
-                            r.fechaVencimiento ??
-                            r.due_date ??
-                            r.dueDate ??
-                            r.vencimiento_fecha ??
-                            ""
+                                r.venc ??
+                                r.fecha_vencimiento ??
+                                r.fechaVencimiento ??
+                                r.due_date ??
+                                r.dueDate ??
+                                r.vencimiento_fecha ??
+                                ""
                         ),
                     } as Account;
                 })
@@ -133,6 +147,23 @@ export default function AccountsReceivableList() {
         }
     }
 
+    async function handleDeleteAll() {
+        setDeletingAll(true);
+        setError("");
+        setSuccess("");
+
+        try {
+            const res = await deleteAllAccounts();
+            setSuccess(res?.message ?? "Todos los registros fueron eliminados correctamente.");
+            setOpenDeleteAll(false);
+            await fetchData();
+        } catch (e: any) {
+            setError(e?.response?.data?.detail ?? e?.message ?? "No se pudo eliminar toda la data.");
+        } finally {
+            setDeletingAll(false);
+        }
+    }
+
     useEffect(() => {
         fetchData();
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -140,8 +171,13 @@ export default function AccountsReceivableList() {
 
     const totals = useMemo(() => {
         const totalImporte = rows.reduce((a, r) => a + toNumber(r.importe), 0);
-        const totalSaldo = rows.reduce((a, r) => a + (r.saldo == null ? toNumber(r.importe) : toNumber(r.saldo)), 0);
-        const vencidos = rows.filter((r) => computeDisplayStatus(r).label.toLowerCase() === "vencido").length;
+        const totalSaldo = rows.reduce(
+            (a, r) => a + (r.saldo == null ? toNumber(r.importe) : toNumber(r.saldo)),
+            0
+        );
+        const vencidos = rows.filter(
+            (r) => computeDisplayStatus(r).label.toLowerCase() === "vencido"
+        ).length;
         return { totalImporte, totalSaldo, count: rows.length, vencidos };
     }, [rows]);
 
@@ -223,7 +259,8 @@ export default function AccountsReceivableList() {
                 flex: 0.6,
                 align: "right",
                 headerAlign: "right",
-                valueGetter: (_value, row) => (row?.saldo == null ? toNumber(row?.importe) : toNumber(row?.saldo)),
+                valueGetter: (_value, row) =>
+                    row?.saldo == null ? toNumber(row?.importe) : toNumber(row?.saldo),
                 valueFormatter: (value) => fmtMoney(toNumber(value)),
             },
             {
@@ -284,36 +321,51 @@ export default function AccountsReceivableList() {
         ];
 
         if (isXs) {
-            const hide = new Set(["condicion", "nro_unico", "nro_letra_factura", "observaciones", "moneda", "vendedores"]);
+            const hide = new Set([
+                "condicion",
+                "nro_unico",
+                "nro_letra_factura",
+                "observaciones",
+                "moneda",
+                "vendedores",
+            ]);
             return cols.map((c) => (hide.has(c.field) ? ({ ...c, hide: true } as any) : c));
         }
         if (isSmDown) {
-            return cols.map((c) => (c.field === "observaciones" ? ({ ...c, hide: true } as any) : c));
+            return cols.map((c) =>
+                c.field === "observaciones" ? ({ ...c, hide: true } as any) : c
+            );
         }
         return cols;
     }, [isXs, isSmDown, vendorOptions]);
 
     return (
         <Box p={{ xs: 1.5, sm: 2, md: 3 }}>
-            <Stack
-                direction={{ xs: "column", sm: "row" }}
-                justifyContent="space-between"
-                alignItems={{ xs: "flex-start", sm: "center" }}
-                mb={2}
-                gap={1.5}
-            >
+            <Stack mb={2} gap={1.5}>
                 <Box sx={{ width: "100%" }}>
                     <Typography variant={isXs ? "h6" : "h5"} fontWeight={900}>
                         Cuentas por Cobrar
                     </Typography>
                     <Typography variant="body2" color="text.secondary">
-                        {totals.count} registros · Importe: {fmtMoney(totals.totalImporte)} · Saldo: {fmtMoney(totals.totalSaldo)} · Vencidos: {totals.vencidos}
+                        {totals.count} registros · Importe: {fmtMoney(totals.totalImporte)} · Saldo:{" "}
+                        {fmtMoney(totals.totalSaldo)} · Vencidos: {totals.vencidos}
                     </Typography>
                 </Box>
 
-                <Stack direction="row" gap={1} flexWrap="wrap" justifyContent="flex-end" sx={{ width: { xs: "100%", sm: "auto" } }}>
+                <Stack
+                    direction="row"
+                    gap={1}
+                    flexWrap="wrap"
+                    justifyContent="flex-start"
+                    sx={{ width: "100%" }}
+                >
                     {isXs ? (
-                        <Button variant="outlined" startIcon={<FilterAltOutlinedIcon />} onClick={() => setOpenFilters(true)} fullWidth>
+                        <Button
+                            variant="outlined"
+                            startIcon={<FilterAltOutlinedIcon />}
+                            onClick={() => setOpenFilters(true)}
+                            fullWidth
+                        >
                             Filtros
                         </Button>
                     ) : null}
@@ -328,12 +380,40 @@ export default function AccountsReceivableList() {
                         Exportar
                     </Button>
 
-                    <Button variant="outlined" onClick={() => setOpenImport(true)} sx={{ flex: isXs ? 1 : "unset" }}>
+                    <Button
+                        variant="outlined"
+                        onClick={() => setOpenImport(true)}
+                        sx={{ flex: isXs ? 1 : "unset" }}
+                    >
                         Importar
                     </Button>
 
-                    <Button variant="contained" onClick={handleOpenCreate} sx={{ flex: isXs ? 1 : "unset" }}>
+                    <Button
+                        variant="contained"
+                        onClick={handleOpenCreate}
+                        sx={{ flex: isXs ? 1 : "unset" }}
+                    >
                         Nueva
+                    </Button>
+
+                    <Button
+                        variant="outlined"
+                        startIcon={<EmailOutlinedIcon />}
+                        onClick={() => setOpenStatement(true)}
+                        sx={{ flex: isXs ? 1 : "unset" }}
+                    >
+                        Estado de cuenta
+                    </Button>
+
+                    <Button
+                        variant="contained"
+                        color="error"
+                        startIcon={<DeleteForeverOutlinedIcon />}
+                        onClick={() => setOpenDeleteAll(true)}
+                        disabled={loading || rows.length === 0}
+                        sx={{ flex: isXs ? 1 : "unset" }}
+                    >
+                        Eliminar todo
                     </Button>
                 </Stack>
             </Stack>
@@ -342,12 +422,27 @@ export default function AccountsReceivableList() {
                 <CardContent sx={{ p: { xs: 1.5, sm: 2 } }}>
                     {!isXs ? (
                         <>
-                            <FiltersBar isXs={isXs} filters={filters} setFilter={setFilter} clearFilters={clearFilters} />
+                            <FiltersBar
+                                isXs={isXs}
+                                filters={filters}
+                                setFilter={setFilter}
+                                clearFilters={clearFilters}
+                            />
                             <Divider sx={{ my: 2 }} />
                         </>
                     ) : null}
 
-                    {error ? <Alert severity="error">{error}</Alert> : null}
+                    {error ? (
+                        <Alert severity="error" sx={{ mb: 2 }}>
+                            {error}
+                        </Alert>
+                    ) : null}
+
+                    {success ? (
+                        <Alert severity="success" sx={{ mb: 2 }}>
+                            {success}
+                        </Alert>
+                    ) : null}
 
                     {loading ? (
                         <Box sx={{ py: 4, display: "flex", justifyContent: "center" }}>
@@ -361,13 +456,17 @@ export default function AccountsReceivableList() {
                                 columns={columns}
                                 getRowId={(row) => row.id}
                                 pageSizeOptions={[10, 20, 50, 100]}
-                                initialState={{ pagination: { paginationModel: { page: 0, pageSize: 100 } } }}
+                                initialState={{
+                                    pagination: { paginationModel: { page: 0, pageSize: 100 } },
+                                }}
                                 disableRowSelectionOnClick
                                 density={isXs ? "compact" : "standard"}
                                 onRowDoubleClick={(p) => nav(`/cuentas/${p.id}`)}
                                 sx={{
                                     "& .MuiDataGrid-cell": { outline: "none" },
-                                    "& .MuiDataGrid-columnHeaders": { minHeight: isXs ? 44 : 56 },
+                                    "& .MuiDataGrid-columnHeaders": {
+                                        minHeight: isXs ? 44 : 56,
+                                    },
                                 }}
                             />
                         </Box>
@@ -417,6 +516,39 @@ export default function AccountsReceivableList() {
                 onClose={() => setOpenImport(false)}
                 onImported={fetchData}
             />
+
+            <StatementDialog
+                open={openStatement}
+                onClose={() => setOpenStatement(false)}
+            />
+
+            <Dialog
+                open={openDeleteAll}
+                onClose={() => !deletingAll && setOpenDeleteAll(false)}
+                maxWidth="xs"
+                fullWidth
+            >
+                <DialogTitle>Eliminar toda la data</DialogTitle>
+                <DialogContent>
+                    <DialogContentText>
+                        Esta acción eliminará todos los registros de cuentas por cobrar cargados en
+                        la base de datos. Esta operación no se puede deshacer.
+                    </DialogContentText>
+                </DialogContent>
+                <DialogActions>
+                    <Button onClick={() => setOpenDeleteAll(false)} disabled={deletingAll}>
+                        Cancelar
+                    </Button>
+                    <Button
+                        onClick={handleDeleteAll}
+                        color="error"
+                        variant="contained"
+                        disabled={deletingAll}
+                    >
+                        {deletingAll ? "Eliminando..." : "Sí, eliminar todo"}
+                    </Button>
+                </DialogActions>
+            </Dialog>
         </Box>
     );
 }

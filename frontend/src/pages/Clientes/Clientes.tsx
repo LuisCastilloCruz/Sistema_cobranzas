@@ -58,10 +58,8 @@ export default function Clientes() {
 
     const [msg, setMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
-    // ✅ Drawer filtros mobile
     const [openFilters, setOpenFilters] = useState(false);
 
-    // ====== FILTROS ======
     const STATUS_OPTIONS = ["", "ACTIVO", "INACTIVO"];
     const CURRENCY_OPTIONS = ["", "PEN", "USD", "EUR"];
     const DOC_OPTIONS = ["", "RUC", "DNI", "CE", "PASAPORTE"];
@@ -203,7 +201,6 @@ export default function Clientes() {
         </Stack>
     );
 
-    // ====== FORM ======
     const emptyForm: Partial<Client> = {
         code: "",
         razon_social: "",
@@ -253,7 +250,6 @@ export default function Clientes() {
         queryFn: fetchClients,
     });
 
-    // ====== FILTRADO FRONT ======
     const filteredRows = useMemo(() => {
         const q = filters.q.trim().toLowerCase();
         const from = filters.dateFrom ? new Date(filters.dateFrom + "T00:00:00") : null;
@@ -306,7 +302,6 @@ export default function Clientes() {
         });
     }, [data, filters]);
 
-    // ====== HANDLERS ======
     const handleView = (row: Client) => {
         setSelected(row);
         setOpenView(true);
@@ -319,7 +314,6 @@ export default function Clientes() {
         setOpenEdit(true);
     };
 
-    // ====== MUTATIONS ======
     const createMut = useMutation({
         mutationFn: createClient,
         onSuccess: () => {
@@ -348,7 +342,7 @@ export default function Clientes() {
     const importMut = useMutation({
         mutationFn: importClientsExcel,
         onSuccess: (r: any) => {
-            setMsg({ type: "success", text: `Import listo ✅ Insertados: ${r?.inserted ?? 0} | Actualizados: ${r?.updated ?? 0}` });
+            setMsg({ type: "success", text: `Import listo ✅ Insertados: ${ r?.inserted ?? 0 } | Actualizados: ${ r?.updated ?? 0 } ` });
             qc.invalidateQueries({ queryKey: ["clients"] });
         },
         onError: (e: any) => setMsg({ type: "error", text: e?.response?.data?.detail ?? "Error importando Excel" }),
@@ -383,7 +377,7 @@ export default function Clientes() {
                 valueGetter: (params: any) => {
                     const v: EmailsJSON = params?.value;
                     if (!v) return "";
-                    const primary = v.primary ? `Primary: ${v.primary}` : "";
+                    const primary = v.primary ? `Primary: ${ v.primary } ` : "";
                     const all = Array.isArray(v.all) ? v.all.join(", ") : "";
                     return [primary, all].filter(Boolean).join(" | ");
                 },
@@ -582,7 +576,7 @@ export default function Clientes() {
 
     return (
         <Box sx={{ p: 3 }}>
-            <Stack direction="row" justifyContent="space-between" alignItems="center" gap={2} flexWrap="wrap">
+            <Stack direction="column" gap={2}>
                 <Box>
                     <Typography variant="h5" fontWeight={900}>
                         Clientes
@@ -592,7 +586,13 @@ export default function Clientes() {
                     </Typography>
                 </Box>
 
-                <Stack direction="row" gap={1.2} alignItems="center" flexWrap="wrap">
+                <Stack
+                    direction="row"
+                    gap={1.2}
+                    alignItems="center"
+                    justifyContent="flex-start"
+                    flexWrap="wrap"
+                >
                     {isXs ? (
                         <Button variant="outlined" startIcon={<FilterAltOutlinedIcon />} onClick={() => setOpenFilters(true)}>
                             Filtros
@@ -694,7 +694,6 @@ export default function Clientes() {
                 </CardContent>
             </Card>
 
-            {/* Drawer filtros móvil */}
             <Drawer anchor="right" open={openFilters} onClose={() => setOpenFilters(false)}>
                 <Box sx={{ width: { xs: 320, sm: 360 }, p: 2 }}>
                     <Stack direction="row" alignItems="center" justifyContent="space-between" mb={1}>
@@ -708,7 +707,6 @@ export default function Clientes() {
                 </Box>
             </Drawer>
 
-            {/* Modal Crear */}
             <Dialog open={openCreate} onClose={() => setOpenCreate(false)} fullWidth maxWidth="md">
                 <DialogTitle sx={{ fontWeight: 900 }}>Nuevo Cliente</DialogTitle>
                 <DialogContent dividers>{renderClientForm()}</DialogContent>
@@ -727,9 +725,8 @@ export default function Clientes() {
                 </DialogActions>
             </Dialog>
 
-            {/* Modal Ver */}
             <Dialog open={openView} onClose={() => setOpenView(false)} fullWidth maxWidth="md">
-                <DialogTitle sx={{ fontWeight: 900 }}>Ver Cliente {selected ? `#${selected.id}` : ""}</DialogTitle>
+                <DialogTitle sx={{ fontWeight: 900 }}>Ver Cliente {selected ? `#${ selected.id } ` : ""}</DialogTitle>
                 <DialogContent dividers>
                     {!selected ? (
                         <Typography variant="body2">No hay cliente seleccionado.</Typography>
@@ -756,9 +753,8 @@ export default function Clientes() {
                 </DialogActions>
             </Dialog>
 
-            {/* Modal Editar */}
             <Dialog open={openEdit} onClose={() => setOpenEdit(false)} fullWidth maxWidth="md">
-                <DialogTitle sx={{ fontWeight: 900 }}>Editar Cliente {selected ? `#${selected.id}` : ""}</DialogTitle>
+                <DialogTitle sx={{ fontWeight: 900 }}>Editar Cliente {selected ? `#${ selected.id } ` : ""}</DialogTitle>
                 <DialogContent dividers>{renderClientForm()}</DialogContent>
                 <DialogActions>
                     <Button onClick={() => setOpenEdit(false)} sx={{ textTransform: "none" }}>

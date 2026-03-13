@@ -1,7 +1,8 @@
+import logging
 import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Any
 
 from sqlalchemy.orm import Session
 from sqlalchemy import desc
@@ -15,6 +16,8 @@ from app.services.mailer import send_email_smtp
 from app.services.email_recipients import parse_email_list
 
 USER_ID = 1
+
+logger = logging.getLogger("reminder_engine")
 
 
 def _money(v: Optional[Decimal]) -> str:
@@ -34,26 +37,27 @@ def _safe_str(x: Optional[str]) -> str:
     return (x or "").strip()
 
 
-
-
-
 def _get_client_primary_email(c: Optional[Client]) -> Optional[str]:
     if not c:
         return None
 
-    # 1) JSON emails.primary
+    # 1) campo directo primary_email
+    primary_email = _safe_str(getattr(c, "primary_email", None))
+    if primary_email and "@" in primary_email and "." in primary_email:
+        return primary_email.lower()
+
+    # 2) JSON emails.primary
     try:
         if isinstance(c.emails, dict):
             primary = _safe_str(c.emails.get("primary"))
             if primary and "@" in primary and "." in primary:
-                return primary
+                return primary.lower()
     except Exception:
-        pass
+        logger.exception("[client_email] error leyendo c.emails dict client_id=%s", getattr(c, "id", None))
 
-    # 2) fallback email_raw (primer token)
+    # 3) fallback email_raw (primer token válido)
     raw = _safe_str(getattr(c, "email_raw", None))
     if raw:
-        # separa por coma/;/saltos
         parts = re.split(r"[,\n;\t]+", raw)
         for p in parts:
             e = _safe_str(p).lower().replace(" ", "")
@@ -64,9 +68,6 @@ def _get_client_primary_email(c: Optional[Client]) -> Optional[str]:
 
 
 def _get_client_emails(c: Optional[Client]) -> List[str]:
-    """
-    ✅ Ahora: SOLO devuelve 1 correo (primary)
-    """
     e = _get_client_primary_email(c)
     return [e] if e else []
 
@@ -81,10 +82,12 @@ def _render_template(text: str, ctx: Dict[str, str]) -> str:
 def get_or_create_template(db: Session) -> EmailTemplate:
     tpl = db.query(EmailTemplate).filter(EmailTemplate.userId == USER_ID).first()
     if not tpl:
+        logger.warning("[template] no existe template userId=%s, creando uno nuevo", USER_ID)
         tpl = EmailTemplate(userId=USER_ID)
         db.add(tpl)
         db.commit()
         db.refresh(tpl)
+        logger.info("[template] template creado id=%s userId=%s", tpl.id, tpl.userId)
     return tpl
 
 
@@ -105,8 +108,22 @@ def _last_sent(db: Session, ar_id: int, notif_type: str) -> Optional[datetime]:
 def _should_send(db: Session, ar_id: int, notif_type: str, repeat_days: int) -> bool:
     last = _last_sent(db, ar_id, notif_type)
     if not last:
+        logger.debug("[cooldown] ar_id=%s notif=%s => nunca enviado, sí enviar", ar_id, notif_type)
         return True
-    return (datetime.utcnow() - last.replace(tzinfo=None)) >= timedelta(days=repeat_days)
+
+    delta = datetime.utcnow() - last.replace(tzinfo=None)
+    allowed = delta >= timedelta(days=repeat_days)
+
+    logger.info(
+        "[cooldown] ar_id=%s notif=%s last_sent=%s delta_days=%.4f repeat_days=%s allowed=%s",
+        ar_id,
+        notif_type,
+        last,
+        delta.total_seconds() / 86400,
+        repeat_days,
+        allowed,
+    )
+    return allowed
 
 
 def _is_manual_paid_or_void(ar: AccountReceivable) -> bool:
@@ -122,100 +139,447 @@ def classify(ar: AccountReceivable, tpl: EmailTemplate, today: date) -> Optional
       - None: no enviar
     """
     if _is_manual_paid_or_void(ar):
+        logger.info(
+            "[classify.skip] ar_id=%s motivo=estado_manual_bloqueado estado=%s",
+            ar.id,
+            ar.estado,
+        )
         return None
+
     if not ar.vencimiento:
+        logger.info(
+            "[classify.skip] ar_id=%s motivo=sin_vencimiento",
+            ar.id,
+        )
+        return None
+
+    saldo = ar.saldo if ar.saldo is not None else ar.importe
+    saldo_num = Decimal(str(saldo or 0))
+
+    if saldo_num <= 0:
+        logger.info(
+            "[classify.skip] ar_id=%s motivo=saldo_no_positivo saldo=%s",
+            ar.id,
+            saldo_num,
+        )
         return None
 
     diff = (ar.vencimiento - today).days
 
     if diff <= 0:
         if tpl.sendOverdue:
+            logger.info(
+                "[classify.ok] ar_id=%s notif=OVERDUE diff=%s vencimiento=%s saldo=%s",
+                ar.id,
+                diff,
+                ar.vencimiento,
+                saldo_num,
+            )
             return ("OVERDUE", diff)
+
+        logger.info(
+            "[classify.skip] ar_id=%s motivo=vencido_pero_sendOverdue_false diff=%s",
+            ar.id,
+            diff,
+        )
         return None
 
-    if diff <= int(tpl.soonDays or 7):
+    soon_days = int(tpl.soonDays or 7)
+    if diff <= soon_days:
+        logger.info(
+            "[classify.ok] ar_id=%s notif=SOON diff=%s soon_days=%s vencimiento=%s saldo=%s",
+            ar.id,
+            diff,
+            soon_days,
+            ar.vencimiento,
+            saldo_num,
+        )
         return ("SOON", diff)
 
+    logger.info(
+        "[classify.skip] ar_id=%s motivo=fuera_rango_soon diff=%s soon_days=%s vencimiento=%s",
+        ar.id,
+        diff,
+        soon_days,
+        ar.vencimiento,
+    )
     return None
+
+
+def _tipo_doc(ar: AccountReceivable) -> str:
+    doc_raw = (_safe_str(ar.nro_letra_factura) or "").strip()
+    return "FACTURA" if doc_raw[:1].upper() == "F" else "LETRA"
+
+
+def _build_group_subject(
+    tpl: EmailTemplate,
+    notif_type: str,
+    client_name: str,
+    docs_count: int,
+    total_saldo: Decimal,
+) -> str:
+    if notif_type == "SOON":
+        base = _safe_str(getattr(tpl, "subjectSoon", None)) or "Aviso: documentos próximos a vencer"
+    else:
+        base = _safe_str(getattr(tpl, "subjectOverdue", None)) or "Aviso: documentos vencidos"
+
+    return f"{base} | {client_name} | {docs_count} documento(s) | Saldo S/ {_money(total_saldo)}"
+
+
+def _build_group_body_text(
+    tpl: EmailTemplate,
+    notif_type: str,
+    client_name: str,
+    docs: List[AccountReceivable],
+) -> str:
+    company = _safe_str(getattr(tpl, "companyName", None)) or "Mi Empresa"
+
+    total_saldo = Decimal("0.00")
+    rows: List[str] = []
+
+    docs_sorted = sorted(
+        docs,
+        key=lambda x: (
+            x.vencimiento or date.max,
+            x.id or 0,
+        )
+    )
+
+    for i, ar in enumerate(docs_sorted, start=1):
+        saldo = ar.saldo if ar.saldo is not None else ar.importe or Decimal("0.00")
+        saldo = Decimal(str(saldo or 0))
+        total_saldo += saldo
+
+        rows.append(
+            f"{i}. {_doc_label(ar)} | "
+            f"Único: {_safe_str(ar.nro_unico) or '-'} | "
+            f"Vence: {ar.vencimiento or '-'} | "
+            f"Saldo: S/ {_money(saldo)} | "
+            f"Banco: {_safe_str(ar.banco) or '-'}"
+        )
+
+    title = "documentos próximos a vencer" if notif_type == "SOON" else "documentos vencidos"
+
+    lines = [
+        f"Hola {client_name},",
+        "",
+        f"Te compartimos el detalle consolidado de tus {title}.",
+        "",
+        "RESUMEN",
+        f"- Cantidad de documentos: {len(docs_sorted)}",
+        f"- Saldo total: S/ {_money(total_saldo)}",
+        "",
+        "DETALLE",
+        *rows,
+        "",
+        "Por favor regularizar en caso corresponda.",
+        "",
+        "Gracias,",
+        company,
+    ]
+
+    return "\n".join(lines)
+
+
+def _build_group_body_html(
+    tpl: EmailTemplate,
+    notif_type: str,
+    client_name: str,
+    docs: List[AccountReceivable],
+) -> str:
+    company = _safe_str(getattr(tpl, "companyName", None)) or "Mi Empresa"
+
+    total_saldo = Decimal("0.00")
+    rows_html = ""
+
+    docs_sorted = sorted(
+        docs,
+        key=lambda x: (
+            x.vencimiento or date.max,
+            x.id or 0,
+        )
+    )
+
+    for ar in docs_sorted:
+        saldo = ar.saldo if ar.saldo is not None else ar.importe or Decimal("0.00")
+        saldo = Decimal(str(saldo or 0))
+        importe = ar.importe or Decimal("0.00")
+        total_saldo += saldo
+
+        rows_html += f"""
+        <tr>
+            <td style="padding:8px;border:1px solid #ddd;">{_doc_label(ar)}</td>
+            <td style="padding:8px;border:1px solid #ddd;">{_safe_str(ar.nro_unico) or '-'}</td>
+            <td style="padding:8px;border:1px solid #ddd;">{ar.vencimiento or '-'}</td>
+            <td style="padding:8px;border:1px solid #ddd;">{_tipo_doc(ar)}</td>
+            <td style="padding:8px;border:1px solid #ddd;">{_safe_str(ar.banco) or '-'}</td>
+            <td style="padding:8px;border:1px solid #ddd;text-align:right;">{_money(Decimal(str(importe or 0)))}</td>
+            <td style="padding:8px;border:1px solid #ddd;text-align:right;">{_money(saldo)}</td>
+        </tr>
+        """
+
+    title = "documentos próximos a vencer" if notif_type == "SOON" else "documentos vencidos"
+
+    return f"""
+    <div style="font-family:Arial,sans-serif;color:#222;">
+      <h2>Aviso de cobranza</h2>
+      <p>Hola <b>{client_name}</b>,</p>
+      <p>Te compartimos el detalle consolidado de tus <b>{title}</b>.</p>
+
+      <h3>Resumen</h3>
+      <ul>
+        <li>Cantidad de documentos: <b>{len(docs_sorted)}</b></li>
+        <li>Saldo total: <b>S/ {_money(total_saldo)}</b></li>
+      </ul>
+
+      <h3>Detalle</h3>
+      <table style="border-collapse:collapse;width:100%;font-size:13px;">
+        <thead>
+          <tr style="background:#f5f5f5;">
+            <th style="padding:8px;border:1px solid #ddd;">Letra/Factura</th>
+            <th style="padding:8px;border:1px solid #ddd;">N° Único</th>
+            <th style="padding:8px;border:1px solid #ddd;">Vencimiento</th>
+            <th style="padding:8px;border:1px solid #ddd;">Tipo</th>
+            <th style="padding:8px;border:1px solid #ddd;">Banco</th>
+            <th style="padding:8px;border:1px solid #ddd;">Importe</th>
+            <th style="padding:8px;border:1px solid #ddd;">Saldo</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows_html}
+        </tbody>
+      </table>
+
+      <p style="margin-top:16px;">Por favor regularizar en caso corresponda.</p>
+      <p style="margin-top:16px;">Gracias,<br>{company}</p>
+    </div>
+    """
 
 
 def run_reminders_once(db: Session) -> Dict[str, int]:
     """
-    Ejecuta 1 ciclo: busca AR, decide envíos, manda correos, loguea.
+    Ejecuta 1 ciclo:
+    - busca AR
+    - decide envíos
+    - AGRUPA por cliente + tipo
+    - manda 1 correo consolidado por cliente/tipo
+    - loguea cada documento enviado
     """
+    logger.info("============================================================")
+    logger.info("[run] INICIO run_reminders_once")
+    logger.info("============================================================")
+
     tpl = get_or_create_template(db)
+
+    logger.info(
+        "[template] id=%s enabled=%s sendHour=%s sendMinute=%s soonDays=%s sendOverdue=%s overdueRepeatDays=%s soonRepeatDays=%s companyName=%s",
+        getattr(tpl, "id", None),
+        getattr(tpl, "enabled", None),
+        getattr(tpl, "sendHour", None),
+        getattr(tpl, "sendMinute", None),
+        getattr(tpl, "soonDays", None),
+        getattr(tpl, "sendOverdue", None),
+        getattr(tpl, "overdueRepeatDays", None),
+        getattr(tpl, "soonRepeatDays", None),
+        getattr(tpl, "companyName", None),
+    )
+
     if not tpl.enabled:
-        return {"checked": 0, "sent": 0, "skipped": 0, "errors": 0}
+        logger.warning("[run] template.enabled=False => no se enviará nada")
+        return {"checked": 0, "sent": 0, "skipped": 0, "errors": 0, "groups": 0}
 
     today = date.today()
+    logger.info("[run] fecha_hoy=%s", today)
 
     q = (
         db.query(AccountReceivable)
         .filter(AccountReceivable.vencimiento.isnot(None))
-        .order_by(AccountReceivable.vencimiento.asc())
+        .order_by(AccountReceivable.vencimiento.asc(), AccountReceivable.id.asc())
     )
     items = q.all()
+
+    logger.info("[run] total_account_receivables_con_vencimiento=%s", len(items))
 
     checked = 0
     sent = 0
     skipped = 0
     errors = 0
+    groups_sent = 0
 
-    # ✅ CC/BCC globales desde plantilla (se aplican a todos los recordatorios)
     cc_emails = parse_email_list(getattr(tpl, "ccEmails", None))
     bcc_emails = parse_email_list(getattr(tpl, "bccEmails", None))
 
+    logger.info("[run] cc_emails=%s", cc_emails)
+    logger.info("[run] bcc_emails=%s", bcc_emails)
+
+    # key = (client_id, notif_type)
+    grouped: Dict[Tuple[int, str], Dict[str, Any]] = {}
+
     for ar in items:
         checked += 1
+
+        logger.info(
+            "[eval] ar_id=%s client_id=%s doc=%s estado=%s vencimiento=%s importe=%s saldo=%s",
+            ar.id,
+            ar.client_id,
+            _doc_label(ar),
+            ar.estado,
+            ar.vencimiento,
+            ar.importe,
+            ar.saldo,
+        )
+
         cls = classify(ar, tpl, today)
         if not cls:
             skipped += 1
+            logger.info("[skip] ar_id=%s motivo=no_classify", ar.id)
             continue
 
         notif_type, diff = cls
         repeat_days = int(tpl.soonRepeatDays if notif_type == "SOON" else tpl.overdueRepeatDays)
 
+        logger.info(
+            "[eval.ok] ar_id=%s notif_type=%s diff=%s repeat_days=%s",
+            ar.id,
+            notif_type,
+            diff,
+            repeat_days,
+        )
+
         if not _should_send(db, ar.id, notif_type, repeat_days):
             skipped += 1
+            logger.info(
+                "[skip] ar_id=%s motivo=cooldown notif_type=%s repeat_days=%s",
+                ar.id,
+                notif_type,
+                repeat_days,
+            )
             continue
 
         client = None
         if ar.client_id:
             client = db.query(Client).filter(Client.id == ar.client_id).first()
 
+        if not client:
+            skipped += 1
+            logger.warning(
+                "[skip] ar_id=%s motivo=sin_cliente client_id=%s",
+                ar.id,
+                ar.client_id,
+            )
+            continue
+
+        logger.info(
+            "[client] ar_id=%s client_id=%s razon_social=%s primary_email=%s email_raw=%s",
+            ar.id,
+            getattr(client, "id", None),
+            getattr(client, "razon_social", None),
+            getattr(client, "primary_email", None),
+            getattr(client, "email_raw", None),
+        )
+
         to_emails = _get_client_emails(client)
         if not to_emails:
             skipped += 1
+            logger.warning(
+                "[skip] ar_id=%s motivo=sin_email client_id=%s razon_social=%s",
+                ar.id,
+                getattr(client, "id", None),
+                getattr(client, "razon_social", None),
+            )
             continue
-        
-        
-        doc_raw = (_safe_str(ar.nro_letra_factura) or "").strip()
-        tipo_doc = "FACTURA" if doc_raw[:1].upper() == "F" else "LETRA"
 
+        key = (client.id, notif_type)
+        if key not in grouped:
+            grouped[key] = {
+                "client": client,
+                "notif_type": notif_type,
+                "to_emails": to_emails,
+                "docs": [],
+            }
+            logger.info(
+                "[group.new] client_id=%s notif_type=%s to=%s",
+                client.id,
+                notif_type,
+                to_emails,
+            )
 
-        ctx = {
-            "cliente": _safe_str(ar.nombre_aceptante) or (_safe_str(client.razon_social) if client else "Cliente"),
-            "doc": _doc_label(ar),
-            "tipo_doc": tipo_doc,   # ✅ NUEVO
-            "vencimiento": str(ar.vencimiento),
-            "importe": _money(ar.importe),
-            "saldo": _money(ar.saldo if ar.saldo is not None else ar.importe),
-            "moneda": _safe_str(ar.moneda) or "",
-            "banco": _safe_str(ar.banco) or "",
-            "empresa": _safe_str(tpl.companyName) or "Mi Empresa",
-            "dias": str(diff),
-            "unico": _safe_str(ar.nro_unico) or str(ar.id),
+        grouped[key]["docs"].append(ar)
 
-        }
+        logger.info(
+            "[group.add] client_id=%s notif_type=%s ar_id=%s doc=%s",
+            client.id,
+            notif_type,
+            ar.id,
+            _doc_label(ar),
+        )
 
-        if notif_type == "SOON":
-            subject = _render_template(tpl.subjectSoon, ctx)
-            body_text = _render_template(tpl.bodyTextSoon, ctx)
-            body_html = _render_template(tpl.bodyHtmlSoon or "", ctx) if tpl.bodyHtmlSoon else None
-        else:
-            subject = _render_template(tpl.subjectOverdue, ctx)
-            body_text = _render_template(tpl.bodyTextOverdue, ctx)
-            body_html = _render_template(tpl.bodyHtmlOverdue or "", ctx) if tpl.bodyHtmlOverdue else None
+    logger.info("[group] total_grupos_armados=%s", len(grouped))
+
+    for (_client_id, notif_type), pack in grouped.items():
+        client: Client = pack["client"]
+        docs: List[AccountReceivable] = pack["docs"]
+        to_emails: List[str] = pack["to_emails"]
+
+        if not docs:
+            logger.warning("[group.skip] client_id=%s notif_type=%s motivo=sin_docs", _client_id, notif_type)
+            continue
+
+        client_name = _safe_str(client.razon_social) or "Cliente"
+
+        total_saldo = Decimal("0.00")
+        for ar in docs:
+            saldo = ar.saldo if ar.saldo is not None else ar.importe or Decimal("0.00")
+            total_saldo += Decimal(str(saldo or 0))
+
+        logger.info(
+            "[group.ready] client_id=%s client_name=%s notif_type=%s docs_count=%s total_saldo=%s to=%s",
+            _client_id,
+            client_name,
+            notif_type,
+            len(docs),
+            total_saldo,
+            to_emails,
+        )
+
+        subject = _build_group_subject(
+            tpl=tpl,
+            notif_type=notif_type,
+            client_name=client_name,
+            docs_count=len(docs),
+            total_saldo=total_saldo,
+        )
+        body_text = _build_group_body_text(
+            tpl=tpl,
+            notif_type=notif_type,
+            client_name=client_name,
+            docs=docs,
+        )
+        body_html = _build_group_body_html(
+            tpl=tpl,
+            notif_type=notif_type,
+            client_name=client_name,
+            docs=docs,
+        )
+
+        logger.info(
+            "[send.try] client_id=%s notif_type=%s subject=%s docs_count=%s",
+            _client_id,
+            notif_type,
+            subject,
+            len(docs),
+        )
+
+        for ar in docs:
+            logger.info(
+                "[send.doc] client_id=%s notif_type=%s ar_id=%s doc=%s vencimiento=%s saldo=%s",
+                _client_id,
+                notif_type,
+                ar.id,
+                _doc_label(ar),
+                ar.vencimiento,
+                ar.saldo if ar.saldo is not None else ar.importe,
+            )
 
         try:
             send_email_smtp(
@@ -228,18 +592,73 @@ def run_reminders_once(db: Session) -> Dict[str, int]:
                 bcc_emails=bcc_emails,
             )
 
-            log = EmailNotificationLog(
-                userId=USER_ID,
-                accountReceivableId=ar.id,
-                notifType=notif_type,
-                toEmails={"to": to_emails, "cc": cc_emails, "bcc": bcc_emails},
-                subject=subject[:255],
+            logger.info(
+                "[send.ok] client_id=%s notif_type=%s to=%s cc=%s bcc=%s docs_count=%s",
+                _client_id,
+                notif_type,
+                to_emails,
+                cc_emails,
+                bcc_emails,
+                len(docs),
             )
-            db.add(log)
+
+            # Aunque el correo sea consolidado, seguimos logueando cada documento
+            for ar in docs:
+                log = EmailNotificationLog(
+                    userId=USER_ID,
+                    accountReceivableId=ar.id,
+                    notifType=notif_type,
+                    toEmails={"to": to_emails, "cc": cc_emails, "bcc": bcc_emails},
+                    subject=subject[:255],
+                )
+                db.add(log)
+
+                logger.info(
+                    "[log.add] ar_id=%s notif_type=%s subject=%s",
+                    ar.id,
+                    notif_type,
+                    subject[:255],
+                )
+
             db.commit()
-            sent += 1
-        except Exception:
+
+            logger.info(
+                "[commit.ok] client_id=%s notif_type=%s docs_count=%s",
+                _client_id,
+                notif_type,
+                len(docs),
+            )
+
+            sent += len(docs)
+            groups_sent += 1
+
+        except Exception as e:
             db.rollback()
             errors += 1
+            logger.exception(
+                "[send.error] client_id=%s notif_type=%s docs_count=%s err=%s",
+                _client_id,
+                notif_type,
+                len(docs),
+                str(e),
+            )
 
-    return {"checked": checked, "sent": sent, "skipped": skipped, "errors": errors}
+    logger.info("------------------------------------------------------------")
+    logger.info(
+        "[run.resumen] checked=%s sent=%s skipped=%s errors=%s groups=%s",
+        checked,
+        sent,
+        skipped,
+        errors,
+        groups_sent,
+    )
+    logger.info("[run] FIN run_reminders_once")
+    logger.info("============================================================")
+
+    return {
+        "checked": checked,
+        "sent": sent,          # documentos marcados/logueados
+        "skipped": skipped,
+        "errors": errors,
+        "groups": groups_sent, # correos consolidados realmente enviados
+    }

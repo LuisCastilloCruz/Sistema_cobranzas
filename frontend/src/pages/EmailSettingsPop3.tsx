@@ -119,7 +119,11 @@ type ScheduleInfo = {
 };
 
 // 🔧 Cambia esto si tu backend no usa /api
-const API_BASE = "http://localhost:8000/api";
+//esto ene le servidor
+//const API_BASE = "http://192.168.2.2:8000/api";
+
+//este en el terminal
+const API_BASE = "http://127.0.0.1:8000/api";
 
 const DEFAULTS: EmailSettings = {
   pop3: {
