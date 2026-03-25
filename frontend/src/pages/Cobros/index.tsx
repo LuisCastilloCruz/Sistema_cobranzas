@@ -127,13 +127,13 @@ export default function AccountsReceivableList() {
                         id: Number.isFinite(idNum) && idNum > 0 ? idNum : -(idx + 1),
                         vencimiento: toISODate(
                             r.vencimiento ??
-                                r.venc ??
-                                r.fecha_vencimiento ??
-                                r.fechaVencimiento ??
-                                r.due_date ??
-                                r.dueDate ??
-                                r.vencimiento_fecha ??
-                                ""
+                            r.venc ??
+                            r.fecha_vencimiento ??
+                            r.fechaVencimiento ??
+                            r.due_date ??
+                            r.dueDate ??
+                            r.vencimiento_fecha ??
+                            ""
                         ),
                     } as Account;
                 })
@@ -199,6 +199,38 @@ export default function AccountsReceivableList() {
 
     const columns: GridColDef[] = useMemo(() => {
         const cols: GridColDef[] = [
+            {
+                field: "actions",
+                type: "actions",
+                headerName: "Acciones",
+                width: 120,
+                getActions: (params) => {
+                    const row = params.row as Account;
+                    return [
+                        <GridActionsCellItem
+                            key="view"
+                            icon={<VisibilityOutlinedIcon />}
+                            label="Ver"
+                            onClick={() => handleOpenView(row)}
+                            showInMenu={false}
+                        />,
+                        <GridActionsCellItem
+                            key="edit"
+                            icon={<EditOutlinedIcon />}
+                            label="Editar"
+                            onClick={() => handleOpenEdit(row)}
+                            showInMenu={false}
+                        />,
+                        <GridActionsCellItem
+                            key="whatsapp"
+                            icon={<WhatsAppIcon />}
+                            label="Enviar WhatsApp"
+                            onClick={() => openWhatsAppShare(row, vendorOptions)}
+                            showInMenu={false}
+                        />,
+                    ];
+                },
+            },
             {
                 field: "client_id",
                 headerName: "RUC",
@@ -286,38 +318,7 @@ export default function AccountsReceivableList() {
                     return "-";
                 },
             },
-            {
-                field: "actions",
-                type: "actions",
-                headerName: "Acciones",
-                width: 120,
-                getActions: (params) => {
-                    const row = params.row as Account;
-                    return [
-                        <GridActionsCellItem
-                            key="view"
-                            icon={<VisibilityOutlinedIcon />}
-                            label="Ver"
-                            onClick={() => handleOpenView(row)}
-                            showInMenu={false}
-                        />,
-                        <GridActionsCellItem
-                            key="edit"
-                            icon={<EditOutlinedIcon />}
-                            label="Editar"
-                            onClick={() => handleOpenEdit(row)}
-                            showInMenu={false}
-                        />,
-                        <GridActionsCellItem
-                            key="whatsapp"
-                            icon={<WhatsAppIcon />}
-                            label="Enviar WhatsApp"
-                            onClick={() => openWhatsAppShare(row, vendorOptions)}
-                            showInMenu={false}
-                        />,
-                    ];
-                },
-            },
+
         ];
 
         if (isXs) {

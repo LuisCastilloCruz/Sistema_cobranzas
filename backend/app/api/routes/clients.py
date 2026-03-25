@@ -51,7 +51,6 @@ def list_clients(db: Session = Depends(get_db)):
     return db.query(Client).order_by(Client.id.desc()).limit(5000).all()
 
 
-
 @router.get("/search")
 def search_clients(
     q: str = Query("", min_length=0),
@@ -61,12 +60,11 @@ def search_clients(
     q = (q or "").strip()
     base_query = db.query(Client)
 
-    # ✅ IMPORTANTE:
-    # si no hay búsqueda, NO limites antes de calcular deuda
     if not q:
         items = (
             base_query
             .order_by(Client.razon_social.asc())
+            .limit(limit)
             .all()
         )
     elif q.isdigit():
@@ -79,6 +77,7 @@ def search_clients(
                 )
             )
             .order_by(Client.razon_social.asc())
+            .limit(limit)
             .all()
         )
     else:
@@ -93,26 +92,27 @@ def search_clients(
                 )
             )
             .order_by(Client.razon_social.asc())
+            .limit(limit)
             .all()
         )
 
     result = []
 
     for c in items:
+        razon_norm = normalize_company_name(c.razon_social or "")
+
         rows = (
             db.query(AccountReceivable)
             .filter(
                 or_(
                     AccountReceivable.client_id == c.id,
-                    AccountReceivable.nombre_aceptante_norm == c.razon_social_norm,
+                    AccountReceivable.nombre_aceptante_norm.ilike(f"%{razon_norm}%"),
+                    AccountReceivable.nombre_aceptante.ilike(f"%{c.razon_social}%"),
                 )
             )
             .order_by(AccountReceivable.vencimiento.asc(), AccountReceivable.id.asc())
             .all()
         )
-
-        if not rows:
-            continue
 
         summary = {
             "Pagado": Decimal("0.00"),
@@ -140,10 +140,6 @@ def search_clients(
             + summary["Vigente"]
         )
 
-        # ✅ solo clientes con deuda real
-        if total_saldo <= Decimal("0.00"):
-            continue
-
         phone = (c.telefono or "").strip()
 
         result.append({
@@ -167,7 +163,6 @@ def search_clients(
 
     result.sort(
         key=lambda x: (
-            -(x["summary"]["total_saldo"] or 0),
             x["razon_social"] or "",
         )
     )

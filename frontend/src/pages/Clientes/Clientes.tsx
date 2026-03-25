@@ -342,7 +342,7 @@ export default function Clientes() {
     const importMut = useMutation({
         mutationFn: importClientsExcel,
         onSuccess: (r: any) => {
-            setMsg({ type: "success", text: `Import listo ✅ Insertados: ${ r?.inserted ?? 0 } | Actualizados: ${ r?.updated ?? 0 } ` });
+            setMsg({ type: "success", text: `Import listo ✅ Insertados: ${r?.inserted ?? 0} | Actualizados: ${r?.updated ?? 0} ` });
             qc.invalidateQueries({ queryKey: ["clients"] });
         },
         onError: (e: any) => setMsg({ type: "error", text: e?.response?.data?.detail ?? "Error importando Excel" }),
@@ -359,6 +359,35 @@ export default function Clientes() {
 
     const columns: GridColDef[] = useMemo(
         () => [
+
+            {
+                field: "actions",
+                headerName: "Acciones",
+                width: 100,
+                sortable: false,
+                filterable: false,
+                disableColumnMenu: true,
+                align: "center",
+                headerAlign: "center",
+                renderCell: (params) => {
+                    const row = params.row as Client;
+                    return (
+                        <Stack direction="row" spacing={0.5}>
+                            <Tooltip title="Ver">
+                                <IconButton size="small" onClick={() => handleView(row)}>
+                                    <VisibilityIcon fontSize="small" />
+                                </IconButton>
+                            </Tooltip>
+
+                            <Tooltip title="Editar">
+                                <IconButton size="small" onClick={() => handleEdit(row)}>
+                                    <EditIcon fontSize="small" />
+                                </IconButton>
+                            </Tooltip>
+                        </Stack>
+                    );
+                },
+            },
             { field: "id", headerName: "ID", width: 90 },
             { field: "code", headerName: "Código", width: 120 },
             { field: "razon_social", headerName: "Razón Social", flex: 1, minWidth: 280 },
@@ -377,7 +406,7 @@ export default function Clientes() {
                 valueGetter: (params: any) => {
                     const v: EmailsJSON = params?.value;
                     if (!v) return "";
-                    const primary = v.primary ? `Primary: ${ v.primary } ` : "";
+                    const primary = v.primary ? `Primary: ${v.primary} ` : "";
                     const all = Array.isArray(v.all) ? v.all.join(", ") : "";
                     return [primary, all].filter(Boolean).join(" | ");
                 },
@@ -436,34 +465,6 @@ export default function Clientes() {
             { field: "created_at", headerName: "Creado", width: 190 },
             { field: "updated_at", headerName: "Actualizado", width: 190 },
 
-            {
-                field: "actions",
-                headerName: "Acciones",
-                width: 100,
-                sortable: false,
-                filterable: false,
-                disableColumnMenu: true,
-                align: "center",
-                headerAlign: "center",
-                renderCell: (params) => {
-                    const row = params.row as Client;
-                    return (
-                        <Stack direction="row" spacing={0.5}>
-                            <Tooltip title="Ver">
-                                <IconButton size="small" onClick={() => handleView(row)}>
-                                    <VisibilityIcon fontSize="small" />
-                                </IconButton>
-                            </Tooltip>
-
-                            <Tooltip title="Editar">
-                                <IconButton size="small" onClick={() => handleEdit(row)}>
-                                    <EditIcon fontSize="small" />
-                                </IconButton>
-                            </Tooltip>
-                        </Stack>
-                    );
-                },
-            },
         ],
         []
     );
@@ -726,7 +727,7 @@ export default function Clientes() {
             </Dialog>
 
             <Dialog open={openView} onClose={() => setOpenView(false)} fullWidth maxWidth="md">
-                <DialogTitle sx={{ fontWeight: 900 }}>Ver Cliente {selected ? `#${ selected.id } ` : ""}</DialogTitle>
+                <DialogTitle sx={{ fontWeight: 900 }}>Ver Cliente {selected ? `#${selected.id} ` : ""}</DialogTitle>
                 <DialogContent dividers>
                     {!selected ? (
                         <Typography variant="body2">No hay cliente seleccionado.</Typography>
@@ -754,7 +755,7 @@ export default function Clientes() {
             </Dialog>
 
             <Dialog open={openEdit} onClose={() => setOpenEdit(false)} fullWidth maxWidth="md">
-                <DialogTitle sx={{ fontWeight: 900 }}>Editar Cliente {selected ? `#${ selected.id } ` : ""}</DialogTitle>
+                <DialogTitle sx={{ fontWeight: 900 }}>Editar Cliente {selected ? `#${selected.id} ` : ""}</DialogTitle>
                 <DialogContent dividers>{renderClientForm()}</DialogContent>
                 <DialogActions>
                     <Button onClick={() => setOpenEdit(false)} sx={{ textTransform: "none" }}>

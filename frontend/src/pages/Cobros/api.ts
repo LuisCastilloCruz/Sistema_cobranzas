@@ -4,7 +4,6 @@ export { http };
 
 export const CLIENT_SEARCH_URL = "/clients/search";
 
-
 export async function fetchClients(q: string = "") {
     const query = String(q ?? "").trim();
 
@@ -12,9 +11,19 @@ export async function fetchClients(q: string = "") {
         params: query ? { q: query, limit: 500 } : { limit: 500 },
     });
 
-    const arr = Array.isArray(res.data) ? res.data : res.data?.items ?? [];
+    console.log("[fetchClients] raw response =", res.data);
 
-    return (arr as any[])
+    const arr = Array.isArray(res.data)
+        ? res.data
+        : res.data?.items ??
+          res.data?.data ??
+          res.data?.clients ??
+          res.data?.results ??
+          [];
+
+    console.log("[fetchClients] extracted arr =", arr);
+
+    const mapped = (arr as any[])
         .map((x) => ({
             id: Number(x.id),
             ruc: String(x.ruc ?? "").trim(),
@@ -32,22 +41,51 @@ export async function fetchClients(q: string = "") {
             },
         }))
         .filter((x) => Number.isFinite(x.id) && x.id > 0 && (x.ruc || x.nombre));
+
+    console.log("[fetchClients] mapped =", mapped);
+
+    return mapped;
 }
 
 export async function fetchVendors() {
     const res = await http.get("/vendedores");
-    const arr = Array.isArray(res.data) ? res.data : res.data?.items ?? [];
+
+    console.log("[fetchVendors] raw response =", res.data);
+
+    const arr = Array.isArray(res.data)
+        ? res.data
+        : res.data?.items ??
+          res.data?.data ??
+          res.data?.vendors ??
+          res.data?.results ??
+          [];
+
+    console.log("[fetchVendors] extracted arr =", arr);
+
     return arr as any[];
 }
 
 export async function fetchAccounts(filters: any) {
     const res = await http.get("/accounts-receivable", { params: filters });
-    const arr = Array.isArray(res.data) ? res.data : res.data?.items ?? [];
+
+    console.log("[fetchAccounts] raw response =", res.data);
+
+    const arr = Array.isArray(res.data)
+        ? res.data
+        : res.data?.items ??
+          res.data?.data ??
+          res.data?.accounts ??
+          res.data?.results ??
+          [];
+
+    console.log("[fetchAccounts] extracted arr =", arr);
+
     return arr as any[];
 }
 
 export async function deleteAllAccounts() {
     const { data } = await http.delete("/accounts-receivable/purge-all");
+    console.log("[deleteAllAccounts] response =", data);
     return data;
 }
 
@@ -55,6 +93,7 @@ export async function getStatementPreview(clientId: number) {
     const { data } = await http.get("/accounts-receivable/statement-preview", {
         params: { client_id: clientId },
     });
+    console.log("[getStatementPreview] response =", data);
     return data;
 }
 
@@ -63,5 +102,6 @@ export async function sendStatementEmail(clientId: number, force: boolean = fals
         client_id: clientId,
         force,
     });
+    console.log("[sendStatementEmail] response =", data);
     return data;
 }

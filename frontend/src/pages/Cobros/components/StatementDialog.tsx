@@ -84,6 +84,8 @@ type PreviewData = {
     items?: PreviewItem[];
 };
 
+const BLOCKED_OBS_FULL = "CANCELA EN 8VO DIA. DEBEMOS PAGAR NOSOTROS";
+
 function formatDateTime(value?: string | null) {
     if (!value) return "-";
     const d = new Date(value);
@@ -116,6 +118,19 @@ function hasValidWhatsapp(phone?: string | null) {
     return digits.length === 11 && digits.startsWith("51");
 }
 
+function normalizeObs(value?: string | null) {
+    return String(value || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toUpperCase();
+}
+
+function isBlockedObsFull(value?: string | null) {
+    return normalizeObs(value) === normalizeObs(BLOCKED_OBS_FULL);
+}
+
 function buildWhatsappText(previewData: PreviewData, fallbackName: string) {
     const clientName =
         previewData?.client?.razon_social ||
@@ -125,6 +140,10 @@ function buildWhatsappText(previewData: PreviewData, fallbackName: string) {
     const clientRuc = previewData?.client?.ruc || "-";
     const summary = previewData?.summary || {};
     const items = Array.isArray(previewData?.items) ? previewData.items : [];
+
+    const blockedItems = items.filter((it) => isBlockedObsFull(it.observaciones));
+    const blockedSaldo = blockedItems.reduce((acc, it) => acc + Number(it.saldo || 0), 0);
+    const netoSaldo = Number(summary.total_saldo || 0) - blockedSaldo;
 
     const lines: string[] = [
         `Hola ${clientName}, te compartimos tu estado de cuenta.`,
@@ -137,6 +156,8 @@ function buildWhatsappText(previewData: PreviewData, fallbackName: string) {
         `Por vencer: S/ ${money(summary.por_vencer)}`,
         `Vigente: S/ ${money(summary.vigente)}`,
         `Pagado: S/ ${money(summary.pagado)}`,
+        `Obs. bloqueada "${BLOCKED_OBS_FULL}": S/ ${money(blockedSaldo)}`,
+        `Saldo neto sin bloqueados: S/ ${money(netoSaldo)}`,
         `Documentos: ${summary.count || 0}`,
     ];
 
@@ -146,7 +167,7 @@ function buildWhatsappText(previewData: PreviewData, fallbackName: string) {
         items.forEach((it, index) => {
             lines.push(
                 `${index + 1}. ${it.nro_letra_factura || "-"} | ${it.nro_unico || "-"}`,
-                `   Vence: ${it.vencimiento || "-"} | Estado: ${it.estado || "-"}`,
+                `   Banco: ${it.banco || "-"} | Vence: ${it.vencimiento || "-"} | Estado: ${it.estado || "-"}`,
                 `   Importe: S/ ${money(it.importe)} | Saldo: S/ ${money(it.saldo)}`
             );
         });
@@ -304,6 +325,23 @@ export default function StatementDialog({
         if (!found) return "";
         return `${found.nombre}${found.ruc ? ` - ${found.ruc}` : ""}`;
     }, [clients, clientId, selectedClient]);
+
+    const blockedStats = useMemo(() => {
+        const items = Array.isArray(preview?.items) ? preview!.items! : [];
+
+        const blockedItems = items.filter((it) => isBlockedObsFull(it.observaciones));
+        const blockedSaldo = blockedItems.reduce((acc, it) => acc + Number(it.saldo || 0), 0);
+        const blockedImporte = blockedItems.reduce((acc, it) => acc + Number(it.importe || 0), 0);
+        const totalSaldo = Number(preview?.summary?.total_saldo || 0);
+        const netoSaldo = totalSaldo - blockedSaldo;
+
+        return {
+            blockedCount: blockedItems.length,
+            blockedSaldo,
+            blockedImporte,
+            netoSaldo,
+        };
+    }, [preview]);
 
     return (
         <Dialog
@@ -564,6 +602,13 @@ export default function StatementDialog({
                                     <b>S/ {money(preview?.summary?.por_vencer)}</b> · Vigente:{" "}
                                     <b>S/ {money(preview?.summary?.vigente)}</b> · Pagado:{" "}
                                     <b>S/ {money(preview?.summary?.pagado)}</b>
+                                </Alert>
+
+                                <Alert severity="warning">
+                                    Obs bloqueada exacta: <b>{BLOCKED_OBS_FULL}</b> · Documentos:{" "}
+                                    <b>{blockedStats.blockedCount}</b> · Saldo bloqueado:{" "}
+                                    <b>S/ {money(blockedStats.blockedSaldo)}</b> · Saldo neto restante:{" "}
+                                    <b>S/ {money(blockedStats.netoSaldo)}</b>
                                 </Alert>
 
                                 <Typography variant="body2">

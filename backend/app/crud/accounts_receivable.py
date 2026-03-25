@@ -6,6 +6,7 @@ from typing import Optional, Any, Dict, List, Tuple
 import io
 import re
 import unicodedata
+import logging
 
 import pandas as pd
 from fastapi import UploadFile
@@ -16,8 +17,11 @@ from app.models.account_receivable import AccountReceivable
 from app.models.client import Client
 from app.models.vendedores import Vendedor
 from app.services.smtp_sender import send_email_smtp
-
 from app.models.statement_send_log import StatementSendLog
+
+logger = logging.getLogger("accounts_receivable_crud")
+
+BLOCKED_OBS_FULL = "CANCELA EN 8VO DIA. DEBEMOS PAGAR NOSOTROS"
 
 
 # -------------------------
@@ -209,6 +213,117 @@ def _find_client_exact(
     return db.query(Client).filter(Client.razon_social_norm == nombre_norm).first()
 
 
+def _normalize_obs_text(value: Optional[str]) -> str:
+    if not value:
+        return ""
+    text = str(value).strip().upper()
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = re.sub(r"\s+", " ", text)
+    return text
+
+
+def _is_blocked_statement_obs(value: Optional[str]) -> bool:
+    return _normalize_obs_text(value) == _normalize_obs_text(BLOCKED_OBS_FULL)
+
+
+def _split_statement_items(items: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    active_items: List[Dict[str, Any]] = []
+    blocked_items: List[Dict[str, Any]] = []
+
+    for it in items:
+        if _is_blocked_statement_obs(it.get("observaciones")):
+            blocked_items.append(it)
+        else:
+            active_items.append(it)
+
+    logger.info(
+        "[statement.split] total=%s active=%s blocked=%s blocked_obs=%s",
+        len(items),
+        len(active_items),
+        len(blocked_items),
+        BLOCKED_OBS_FULL,
+    )
+
+    if blocked_items:
+        for it in blocked_items[:20]:
+            logger.info(
+                "[statement.blocked.item] id=%s doc=%s unico=%s banco=%s saldo=%s obs=%s",
+                it.get("id"),
+                it.get("nro_letra_factura"),
+                it.get("nro_unico"),
+                it.get("banco"),
+                it.get("saldo"),
+                it.get("observaciones"),
+            )
+
+    return active_items, blocked_items
+
+
+def _sum_statement_summary(items: List[Dict[str, Any]]) -> Dict[str, float]:
+    summary_dec = {
+        "Pagado": Decimal("0.00"),
+        "Vencido": Decimal("0.00"),
+        "Por vencer": Decimal("0.00"),
+        "Vigente": Decimal("0.00"),
+        "Anulado": Decimal("0.00"),
+    }
+
+    for it in items:
+        estado = str(it.get("estado") or "Vigente")
+        saldo = Decimal(str(it.get("saldo") or 0))
+        if estado not in summary_dec:
+            estado = "Vigente"
+        summary_dec[estado] += saldo
+
+    total_saldo = sum((Decimal(str(i.get("saldo") or 0)) for i in items), Decimal("0.00"))
+
+    result = {
+        "pagado": float(summary_dec["Pagado"]),
+        "vencido": float(summary_dec["Vencido"]),
+        "por_vencer": float(summary_dec["Por vencer"]),
+        "vigente": float(summary_dec["Vigente"]),
+        "anulado": float(summary_dec["Anulado"]),
+        "total_saldo": float(total_saldo),
+        "count": len(items),
+    }
+
+    logger.info(
+        "[statement.summary] count=%s total=%s vencido=%s por_vencer=%s vigente=%s pagado=%s anulado=%s",
+        result["count"],
+        result["total_saldo"],
+        result["vencido"],
+        result["por_vencer"],
+        result["vigente"],
+        result["pagado"],
+        result["anulado"],
+    )
+
+    return result
+
+
+def _build_statement_banks_summary(items: List[Dict[str, Any]]) -> Tuple[str, str]:
+    counts: Dict[str, int] = {}
+
+    for it in items:
+        bank = _safe_str(it.get("banco")) or "SIN BANCO"
+        counts[bank] = counts.get(bank, 0) + 1
+
+    banks_sorted = sorted(counts.items(), key=lambda x: x[0].lower())
+
+    banks_only = ", ".join(bank for bank, _ in banks_sorted) if banks_sorted else "-"
+    banks_with_count = " | ".join(f"{bank} ({qty})" for bank, qty in banks_sorted) if banks_sorted else "-"
+
+    logger.info(
+        "[statement.banks] unique=%s banks_only=%s banks_with_count=%s",
+        len(banks_sorted),
+        banks_only,
+        banks_with_count,
+    )
+
+    return banks_only, banks_with_count
+
+
 def _serialize_ar(
     ar: AccountReceivable,
     c: Optional[Client],
@@ -330,6 +445,7 @@ def list_accounts_receivable(
         query.order_by(AccountReceivable.vencimiento.asc()).all()
     )
 
+    logger.info("[list_ar] returned_rows=%s", len(rows))
     return [_serialize_ar(ar, c, v) for (ar, c, v) in rows]
 
 
@@ -356,6 +472,8 @@ def create_account_receivable(db: Session, payload):
     db.add(row)
     db.commit()
     db.refresh(row)
+
+    logger.info("[create_ar] created id=%s client_id=%s", row.id, row.client_id)
     return row
 
 
@@ -458,6 +576,8 @@ def update_account_receivable(
     current_client = db.query(Client).filter(Client.id == obj.client_id).first() if obj.client_id else None
     current_vendor = db.query(Vendedor).filter(Vendedor.id == obj.vendedor_id).first() if obj.vendedor_id else None
 
+    logger.info("[update_ar] id=%s mass_updated=%s", ar_id, mass_updated)
+
     return {
         "ok": True,
         "item": _serialize_ar(obj, current_client, current_vendor),
@@ -506,7 +626,7 @@ async def import_accounts_receivable_excel(
     cols_raw = df.iloc[header_row, start_col:].tolist()
     cols = [str(c).strip() for c in cols_raw]
 
-    data = df.iloc[header_row + 1 :, start_col:].copy()
+    data = df.iloc[header_row + 1:, start_col:].copy()
     data.columns = cols
 
     vendor_col = _pick_vendor_col(cols, vendor_column)
@@ -615,6 +735,14 @@ async def import_accounts_receivable_excel(
 
     db.commit()
 
+    logger.info(
+        "[import_ar] inserted=%s updated=%s skipped=%s linked_clients=%s",
+        inserted,
+        updated,
+        skipped,
+        linked_clients,
+    )
+
     return {
         "message": "Importación completada",
         "inserted": inserted,
@@ -637,6 +765,7 @@ async def import_accounts_receivable_excel(
 def purge_all_accounts_receivable(db: Session):
     deleted = db.query(AccountReceivable).delete(synchronize_session=False)
     db.commit()
+    logger.warning("[purge_all_ar] deleted=%s", deleted)
     return {
         "ok": True,
         "deleted": deleted,
@@ -672,72 +801,6 @@ def _display_status_for_statement(row: AccountReceivable) -> str:
     return "Vigente"
 
 
-def get_client_statement_preview(db: Session, client_id: int) -> Dict[str, Any]:
-    client = db.query(Client).filter(Client.id == client_id).first()
-    if not client:
-        raise ValueError("Cliente no existe")
-
-    rows = (
-        db.query(AccountReceivable)
-        .filter(AccountReceivable.client_id == client_id)
-        .order_by(AccountReceivable.vencimiento.asc(), AccountReceivable.id.asc())
-        .all()
-    )
-
-    items = []
-    summary = {
-        "Pagado": Decimal("0.00"),
-        "Vencido": Decimal("0.00"),
-        "Por vencer": Decimal("0.00"),
-        "Vigente": Decimal("0.00"),
-        "Anulado": Decimal("0.00"),
-    }
-
-    for r in rows:
-        estado_calc = _display_status_for_statement(r)
-        saldo = r.saldo if r.saldo is not None else r.importe or Decimal("0.00")
-        importe = r.importe or Decimal("0.00")
-
-        summary[estado_calc] += Decimal(str(saldo or 0))
-
-        items.append(
-            {
-                "id": r.id,
-                "nro_unico": r.nro_unico,
-                "nro_letra_factura": r.nro_letra_factura,
-                "banco": r.banco,
-                "condicion": r.condicion,
-                "vencimiento": r.vencimiento.isoformat() if r.vencimiento else None,
-                "moneda": r.moneda,
-                "importe": float(importe),
-                "saldo": float(saldo),
-                "estado": estado_calc,
-                "observaciones": r.observaciones,
-            }
-        )
-
-    total_saldo = sum((Decimal(str(i["saldo"])) for i in items), Decimal("0.00"))
-
-    return {
-        "client": {
-            "id": client.id,
-            "ruc": client.ruc,
-            "razon_social": client.razon_social,
-            "email": client.primary_email,
-        },
-        "summary": {
-            "pagado": float(summary["Pagado"]),
-            "vencido": float(summary["Vencido"]),
-            "por_vencer": float(summary["Por vencer"]),
-            "vigente": float(summary["Vigente"]),
-            "anulado": float(summary["Anulado"]),
-            "total_saldo": float(total_saldo),
-            "count": len(items),
-        },
-        "items": items,
-    }
-
-
 def _fmt_money(n: Any) -> str:
     try:
         return f"{Decimal(str(n or 0)):.2f}"
@@ -749,6 +812,18 @@ def _build_statement_html(preview: Dict[str, Any]) -> str:
     client = preview["client"]
     summary = preview["summary"]
     items = preview["items"]
+    blocked_summary = preview.get("blocked_summary") or {}
+
+    banks_only, banks_with_count = _build_statement_banks_summary(items)
+
+    logger.info(
+        "[statement.html] client_id=%s rows=%s total_neto=%s blocked_count=%s blocked_total=%s",
+        client.get("id"),
+        len(items),
+        summary.get("total_saldo"),
+        blocked_summary.get("count", 0),
+        blocked_summary.get("total_saldo", 0),
+    )
 
     rows_html = ""
     for it in items:
@@ -756,11 +831,18 @@ def _build_statement_html(preview: Dict[str, Any]) -> str:
         <tr>
             <td style="padding:8px;border:1px solid #ddd;">{it.get('nro_letra_factura') or '-'}</td>
             <td style="padding:8px;border:1px solid #ddd;">{it.get('nro_unico') or '-'}</td>
+            <td style="padding:8px;border:1px solid #ddd;">{it.get('banco') or '-'}</td>
             <td style="padding:8px;border:1px solid #ddd;">{it.get('vencimiento') or '-'}</td>
             <td style="padding:8px;border:1px solid #ddd;">{it.get('estado') or '-'}</td>
             <td style="padding:8px;border:1px solid #ddd;text-align:right;">{_fmt_money(it.get('importe'))}</td>
             <td style="padding:8px;border:1px solid #ddd;text-align:right;">{_fmt_money(it.get('saldo'))}</td>
         </tr>
+        """
+
+    blocked_note_html = ""
+    if blocked_summary.get("count", 0) > 0:
+        blocked_note_html = f"""
+        
         """
 
     return f"""
@@ -776,8 +858,12 @@ def _build_statement_html(preview: Dict[str, Any]) -> str:
         <li>Por vencer: S/ {_fmt_money(summary.get('por_vencer'))}</li>
         <li>Vigente: S/ {_fmt_money(summary.get('vigente'))}</li>
         <li>Anulado: S/ {_fmt_money(summary.get('anulado'))}</li>
+        <li>Bancos involucrados: <b>{banks_only}</b></li>
+        <li>Distribución por banco: <b>{banks_with_count}</b></li>
         <li><b>Total saldo:</b> S/ {_fmt_money(summary.get('total_saldo'))}</li>
       </ul>
+
+      {blocked_note_html}
 
       <h3>Detalle</h3>
       <table style="border-collapse:collapse;width:100%;font-size:13px;">
@@ -785,6 +871,7 @@ def _build_statement_html(preview: Dict[str, Any]) -> str:
           <tr style="background:#f5f5f5;">
             <th style="padding:8px;border:1px solid #ddd;">Letra/Factura</th>
             <th style="padding:8px;border:1px solid #ddd;">N° Único</th>
+            <th style="padding:8px;border:1px solid #ddd;">Banco</th>
             <th style="padding:8px;border:1px solid #ddd;">Vencimiento</th>
             <th style="padding:8px;border:1px solid #ddd;">Estado</th>
             <th style="padding:8px;border:1px solid #ddd;">Importe</th>
@@ -803,6 +890,16 @@ def _build_statement_text(preview: Dict[str, Any]) -> str:
     client = preview["client"]
     summary = preview["summary"]
     items = preview["items"]
+    blocked_summary = preview.get("blocked_summary") or {}
+
+    banks_only, banks_with_count = _build_statement_banks_summary(items)
+
+    logger.info(
+        "[statement.text] client_id=%s rows=%s total_neto=%s",
+        client.get("id"),
+        len(items),
+        summary.get("total_saldo"),
+    )
 
     lines = [
         "ESTADO DE CUENTA",
@@ -815,15 +912,30 @@ def _build_statement_text(preview: Dict[str, Any]) -> str:
         f"Por vencer: S/ {_fmt_money(summary.get('por_vencer'))}",
         f"Vigente: S/ {_fmt_money(summary.get('vigente'))}",
         f"Anulado: S/ {_fmt_money(summary.get('anulado'))}",
+        f"Bancos involucrados: {banks_only}",
+        f"Distribución por banco: {banks_with_count}",
         f"Total saldo: S/ {_fmt_money(summary.get('total_saldo'))}",
+    ]
+
+    if blocked_summary.get("count", 0) > 0:
+        lines.extend([
+            "",
+            "EXCLUSIONES",
+            f"Observación excluida: {blocked_summary.get('obs_text')}",
+            f"Documentos excluidos: {blocked_summary.get('count')}",
+            f"Saldo excluido: S/ {_fmt_money(blocked_summary.get('total_saldo'))}",
+        ])
+
+    lines.extend([
         "",
         "DETALLE",
-    ]
+    ])
 
     for it in items:
         lines.append(
             f"- {it.get('nro_letra_factura') or '-'} | "
             f"{it.get('nro_unico') or '-'} | "
+            f"Banco: {it.get('banco') or '-'} | "
             f"Vence: {it.get('vencimiento') or '-'} | "
             f"Estado: {it.get('estado') or '-'} | "
             f"Saldo: S/ {_fmt_money(it.get('saldo'))}"
@@ -832,34 +944,91 @@ def _build_statement_text(preview: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def send_client_statement_email(db: Session, client_id: int) -> Dict[str, Any]:
-    preview = get_client_statement_preview(db, client_id)
-    client = preview["client"]
+def get_client_statement_preview(db: Session, client_id: int) -> Dict[str, Any]:
+    client = db.query(Client).filter(Client.id == client_id).first()
+    if not client:
+        raise ValueError("Cliente no existe")
 
-    to_email = (client.get("email") or "").strip()
-    if not to_email:
-        raise ValueError("El cliente no tiene correo principal registrado")
+    rows = (
+        db.query(AccountReceivable)
+        .filter(AccountReceivable.client_id == client_id)
+        .order_by(AccountReceivable.vencimiento.asc(), AccountReceivable.id.asc())
+        .all()
+    )
 
-    subject = f"Estado de Cuenta - {client.get('razon_social') or 'Cliente'}"
-    body_html = _build_statement_html(preview)
-    body_text = _build_statement_text(preview)
+    logger.info(
+        "[statement.preview.start] client_id=%s razon_social=%s total_rows_db=%s",
+        client_id,
+        client.razon_social,
+        len(rows),
+    )
 
-    send_email_smtp(
-        db,
-        to_emails=[to_email],
-        subject=subject,
-        body_text=body_text,
-        body_html=body_html,
+    all_items: List[Dict[str, Any]] = []
+
+    for r in rows:
+        estado_calc = _display_status_for_statement(r)
+        saldo = r.saldo if r.saldo is not None else r.importe or Decimal("0.00")
+        importe = r.importe or Decimal("0.00")
+
+        item = {
+            "id": r.id,
+            "nro_unico": r.nro_unico,
+            "nro_letra_factura": r.nro_letra_factura,
+            "banco": r.banco,
+            "condicion": r.condicion,
+            "vencimiento": r.vencimiento.isoformat() if r.vencimiento else None,
+            "moneda": r.moneda,
+            "importe": float(importe),
+            "saldo": float(saldo),
+            "estado": estado_calc,
+            "observaciones": r.observaciones,
+        }
+        all_items.append(item)
+
+    send_items, blocked_items = _split_statement_items(all_items)
+
+    summary = _sum_statement_summary(send_items)
+    all_summary = _sum_statement_summary(all_items)
+
+    blocked_summary = {
+        "obs_text": BLOCKED_OBS_FULL,
+        "count": len(blocked_items),
+        "total_importe": float(
+            sum((Decimal(str(i.get("importe") or 0)) for i in blocked_items), Decimal("0.00"))
+        ),
+        "total_saldo": float(
+            sum((Decimal(str(i.get("saldo") or 0)) for i in blocked_items), Decimal("0.00"))
+        ),
+    }
+
+    logger.info(
+        "[statement.preview.end] client_id=%s total_all=%s total_blocked=%s total_send=%s count_all=%s count_blocked=%s count_send=%s",
+        client_id,
+        all_summary.get("total_saldo"),
+        blocked_summary.get("total_saldo"),
+        summary.get("total_saldo"),
+        all_summary.get("count"),
+        blocked_summary.get("count"),
+        summary.get("count"),
     )
 
     return {
-        "ok": True,
-        "message": f"Estado de cuenta enviado a {to_email}",
-        "client_id": client_id,
-        "email": to_email,
+        "client": {
+            "id": client.id,
+            "ruc": client.ruc,
+            "razon_social": client.razon_social,
+            "email": client.primary_email,
+            "phone": getattr(client, "telefono", None),
+        },
+        "summary": summary,
+        "all_summary": all_summary,
+        "blocked_summary": blocked_summary,
+        "send_control": get_client_statement_send_status(db, client_id),
+        "items": send_items,
+        "blocked_items": blocked_items,
     }
-    
-    
+
+
 # -------------------------
 # CONTROL DE ENVÍO MENSUAL DE ESTADO DE CUENTA
 # -------------------------
@@ -895,7 +1064,7 @@ def get_client_statement_send_status(db: Session, client_id: int) -> Dict[str, A
     month_log = _get_statement_log_for_month(db, client_id, year, month)
     last_log = _get_last_statement_log(db, client_id)
 
-    return {
+    status = {
         "year": year,
         "month": month,
         "already_sent_this_month": bool(month_log),
@@ -906,75 +1075,24 @@ def get_client_statement_send_status(db: Session, client_id: int) -> Dict[str, A
         "last_forced": bool(last_log.forced) if last_log else False,
     }
 
-
-def get_client_statement_preview(db: Session, client_id: int) -> Dict[str, Any]:
-    client = db.query(Client).filter(Client.id == client_id).first()
-    if not client:
-        raise ValueError("Cliente no existe")
-
-    rows = (
-        db.query(AccountReceivable)
-        .filter(AccountReceivable.client_id == client_id)
-        .order_by(AccountReceivable.vencimiento.asc(), AccountReceivable.id.asc())
-        .all()
+    logger.info(
+        "[statement.status] client_id=%s already_sent_this_month=%s last_sent_at=%s",
+        client_id,
+        status["already_sent_this_month"],
+        status["last_sent_at"],
     )
 
-    items = []
-    summary = {
-        "Pagado": Decimal("0.00"),
-        "Vencido": Decimal("0.00"),
-        "Por vencer": Decimal("0.00"),
-        "Vigente": Decimal("0.00"),
-        "Anulado": Decimal("0.00"),
-    }
-
-    for r in rows:
-        estado_calc = _display_status_for_statement(r)
-        saldo = r.saldo if r.saldo is not None else r.importe or Decimal("0.00")
-        importe = r.importe or Decimal("0.00")
-
-        summary[estado_calc] += Decimal(str(saldo or 0))
-
-        items.append(
-            {
-                "id": r.id,
-                "nro_unico": r.nro_unico,
-                "nro_letra_factura": r.nro_letra_factura,
-                "banco": r.banco,
-                "condicion": r.condicion,
-                "vencimiento": r.vencimiento.isoformat() if r.vencimiento else None,
-                "moneda": r.moneda,
-                "importe": float(importe),
-                "saldo": float(saldo),
-                "estado": estado_calc,
-                "observaciones": r.observaciones,
-            }
-        )
-
-    total_saldo = sum((Decimal(str(i["saldo"])) for i in items), Decimal("0.00"))
-
-    return {
-        "client": {
-            "id": client.id,
-            "ruc": client.ruc,
-            "razon_social": client.razon_social,
-            "email": client.primary_email,
-        },
-        "summary": {
-            "pagado": float(summary["Pagado"]),
-            "vencido": float(summary["Vencido"]),
-            "por_vencer": float(summary["Por vencer"]),
-            "vigente": float(summary["Vigente"]),
-            "anulado": float(summary["Anulado"]),
-            "total_saldo": float(total_saldo),
-            "count": len(items),
-        },
-        "send_control": get_client_statement_send_status(db, client_id),
-        "items": items,
-    }
+    return status
 
 
 def send_client_statement_email(db: Session, client_id: int, force: bool = False) -> Dict[str, Any]:
+    logger.info(
+        "[statement.send.start] client_id=%s force=%s blocked_obs=%s",
+        client_id,
+        force,
+        BLOCKED_OBS_FULL,
+    )
+
     preview = get_client_statement_preview(db, client_id)
     client = preview["client"]
 
@@ -988,9 +1106,36 @@ def send_client_statement_email(db: Session, client_id: int, force: bool = False
     if existing_month_log and not force:
         raise ValueError("Este estado de cuenta ya fue enviado este mes. Usa force=true para reenviar.")
 
-    subject = f"Estado de Cuenta - {client.get('razon_social') or 'Cliente'}"
+    banks_only, _banks_with_count = _build_statement_banks_summary(preview["items"])
+    blocked_summary = preview.get("blocked_summary") or {}
+    summary = preview.get("summary") or {}
+
+    subject = (
+        f"Estado de Cuenta - {client.get('razon_social') or 'Cliente'} | "
+        f"Bancos: {banks_only} | "
+        f"Saldo neto: S/ {_fmt_money(summary.get('total_saldo'))}"
+    )
+
+    logger.info(
+        "[statement.send.payload] client_id=%s to=%s total_neto=%s total_blocked=%s count_send=%s count_blocked=%s subject=%s",
+        client_id,
+        to_email,
+        summary.get("total_saldo"),
+        blocked_summary.get("total_saldo"),
+        len(preview.get("items") or []),
+        blocked_summary.get("count", 0),
+        subject,
+    )
+
     body_html = _build_statement_html(preview)
     body_text = _build_statement_text(preview)
+
+    logger.info(
+        "[statement.send.rendered] client_id=%s html_len=%s text_len=%s",
+        client_id,
+        len(body_html or ""),
+        len(body_text or ""),
+    )
 
     send_email_smtp(
         db,
@@ -999,6 +1144,8 @@ def send_client_statement_email(db: Session, client_id: int, force: bool = False
         body_text=body_text,
         body_html=body_html,
     )
+
+    logger.info("[statement.send.smtp_ok] client_id=%s to=%s", client_id, to_email)
 
     now_ts = datetime.now()
 
@@ -1025,11 +1172,20 @@ def send_client_statement_email(db: Session, client_id: int, force: bool = False
     db.commit()
     db.refresh(log_row)
 
+    logger.info(
+        "[statement.send.end] client_id=%s action=%s send_log_id=%s total_neto=%s",
+        client_id,
+        action,
+        getattr(log_row, "id", None),
+        summary.get("total_saldo"),
+    )
+
     return {
         "ok": True,
         "message": f"Estado de cuenta {action} a {to_email}",
         "client_id": client_id,
         "email": to_email,
         "force": bool(force),
+        "blocked_summary": blocked_summary,
         "send_control": get_client_statement_send_status(db, client_id),
     }

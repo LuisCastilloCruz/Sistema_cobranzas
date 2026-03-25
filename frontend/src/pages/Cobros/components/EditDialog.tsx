@@ -45,6 +45,8 @@ export default function EditDialog({
     const [clientLoading, setClientLoading] = useState(false);
 
     const [applyToSimilar, setApplyToSimilar] = useState(true);
+    const [clientRucInput, setClientRucInput] = useState("");
+    const [clientNameInput, setClientNameInput] = useState("");
 
     const selectedVendor = useMemo(() => {
         const vid = Number(form.vendedor_id);
@@ -54,14 +56,29 @@ export default function EditDialog({
 
     useEffect(() => {
         if (!open) return;
+
         setMsg("");
 
         if (!selected) {
             setForm({});
             setSelectedClient(null);
             setApplyToSimilar(true);
+            setClientQuery("");
+            setClientOptions([]);
+            setClientLoading(false);
+            setClientRucInput("");
+            setClientNameInput("");
             return;
         }
+
+        const initialClient =
+            selected.client_id
+                ? {
+                    id: Number(selected.client_id),
+                    ruc: selected.client_ruc ?? "",
+                    nombre: selected.nombre_aceptante ?? "",
+                }
+                : null;
 
         setForm({
             client_id: selected.client_id ?? null,
@@ -81,17 +98,11 @@ export default function EditDialog({
             observaciones: selected.observaciones ?? "",
         });
 
-        setSelectedClient(
-            selected.client_id
-                ? {
-                      id: Number(selected.client_id),
-                      ruc: selected.client_ruc ?? "",
-                      nombre: selected.nombre_aceptante ?? "",
-                  }
-                : null
-        );
-
+        setSelectedClient(initialClient);
+        setClientRucInput(selected.client_ruc ?? "");
+        setClientNameInput(selected.nombre_aceptante ?? "");
         setClientQuery("");
+        setClientOptions(initialClient ? [initialClient] : []);
         setApplyToSimilar(true);
     }, [open, selected]);
 
@@ -99,8 +110,20 @@ export default function EditDialog({
         let alive = true;
         const q = clientQuery.trim();
 
+        console.log("[CLIENT SEARCH] query =", q);
+        console.log("[CLIENT SEARCH] selectedClient =", selectedClient);
+
         if (q.length < 2) {
-            setClientOptions([]);
+            setClientOptions((prev) => {
+                if (selectedClient) {
+                    const exists = prev.some((x) => x.id === selectedClient.id);
+                    const next = exists ? prev : [selectedClient];
+                    console.log("[CLIENT SEARCH] q<2, next options =", next);
+                    return next;
+                }
+                console.log("[CLIENT SEARCH] q<2, clear options");
+                return [];
+            });
             setClientLoading(false);
             return;
         }
@@ -111,10 +134,21 @@ export default function EditDialog({
             try {
                 const opts = await fetchClients(q);
                 if (!alive) return;
-                setClientOptions(opts);
-            } catch {
+
+                console.log("[CLIENT SEARCH] API opts =", opts);
+
+                if (selectedClient) {
+                    const exists = opts.some((x) => x.id === selectedClient.id);
+                    const next = exists ? opts : [selectedClient, ...opts];
+                    console.log("[CLIENT SEARCH] merged opts =", next);
+                    setClientOptions(next);
+                } else {
+                    setClientOptions(opts);
+                }
+            } catch (err) {
+                console.log("[CLIENT SEARCH] ERROR =", err);
                 if (!alive) return;
-                setClientOptions([]);
+                setClientOptions(selectedClient ? [selectedClient] : []);
             } finally {
                 if (!alive) return;
                 setClientLoading(false);
@@ -125,7 +159,44 @@ export default function EditDialog({
             alive = false;
             clearTimeout(t);
         };
-    }, [clientQuery]);
+    }, [clientQuery, selectedClient]);
+
+    function applyClient(opt: ClientOption | null) {
+        console.log("[APPLY CLIENT] opt =", opt);
+
+        setSelectedClient(opt);
+
+        if (!opt) {
+            setForm((p) => ({
+                ...p,
+                client_id: null,
+            }));
+            return;
+        }
+
+        setForm((p) => {
+            const next = {
+                ...p,
+                client_id: opt.id,
+                client_ruc: opt.ruc ?? "",
+                nombre_aceptante: opt.nombre ?? "",
+            };
+            console.log("[APPLY CLIENT] next form =", next);
+            return next;
+        });
+
+        setClientRucInput(opt.ruc ?? "");
+        setClientNameInput(opt.nombre ?? "");
+        setClientOptions((prev) => {
+            const exists = prev.some((x) => x.id === opt.id);
+            const next = exists ? prev : [opt, ...prev];
+            console.log("[APPLY CLIENT] next options =", next);
+            return next;
+        });
+    }
+
+
+
 
     async function handleSave() {
         if (!selected) return;
@@ -178,23 +249,30 @@ export default function EditDialog({
                         loading={clientLoading}
                         filterOptions={(x) => x}
                         getOptionLabel={optionLabel as any}
-                        isOptionEqualToValue={(a: any, b: any) => a.id === b.id}
+                        isOptionEqualToValue={(a: any, b: any) => a?.id === b?.id}
                         value={selectedClient}
                         onChange={(_, opt: any) => {
-                            setSelectedClient(opt);
-                            if (!opt) return;
-                            setForm((p) => ({
-                                ...p,
-                                client_id: opt.id,
-                                client_ruc: opt.ruc,
-                                nombre_aceptante: opt.nombre,
-                            }));
+                            applyClient(opt);
                         }}
-                        inputValue={(form.client_ruc ?? "") as any}
+                        inputValue={clientRucInput}
                         onInputChange={(_, v, reason) => {
-                            if (reason !== "input") return;
-                            setForm((p) => ({ ...p, client_ruc: v }));
-                            setClientQuery(v);
+                            console.log("[RUC INPUT CHANGE]", { v, reason });
+
+                            setClientRucInput(v);
+
+                            if (reason === "input") {
+                                setForm((p) => ({
+                                    ...p,
+                                    client_ruc: v,
+                                    client_id: null,
+                                }));
+                                setClientQuery(v);
+                            }
+
+                            if (reason === "clear") {
+                                setSelectedClient(null);
+                                setClientQuery("");
+                            }
                         }}
                         renderInput={(params) => (
                             <TextField
@@ -221,23 +299,30 @@ export default function EditDialog({
                         loading={clientLoading}
                         filterOptions={(x) => x}
                         getOptionLabel={optionLabel as any}
-                        isOptionEqualToValue={(a: any, b: any) => a.id === b.id}
+                        isOptionEqualToValue={(a: any, b: any) => a?.id === b?.id}
                         value={selectedClient}
                         onChange={(_, opt: any) => {
-                            setSelectedClient(opt);
-                            if (!opt) return;
-                            setForm((p) => ({
-                                ...p,
-                                client_id: opt.id,
-                                client_ruc: opt.ruc,
-                                nombre_aceptante: opt.nombre,
-                            }));
+                            applyClient(opt);
                         }}
-                        inputValue={form.nombre_aceptante ?? ""}
+                        inputValue={clientNameInput}
                         onInputChange={(_, v, reason) => {
-                            if (reason !== "input") return;
-                            setForm((p) => ({ ...p, nombre_aceptante: v }));
-                            setClientQuery(v);
+                            console.log("[NAME INPUT CHANGE]", { v, reason });
+
+                            setClientNameInput(v);
+
+                            if (reason === "input") {
+                                setForm((p) => ({
+                                    ...p,
+                                    nombre_aceptante: v,
+                                    client_id: null,
+                                }));
+                                setClientQuery(v);
+                            }
+
+                            if (reason === "clear") {
+                                setSelectedClient(null);
+                                setClientQuery("");
+                            }
                         }}
                         renderInput={(params) => (
                             <TextField

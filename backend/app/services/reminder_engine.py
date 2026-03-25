@@ -1,3 +1,4 @@
+import unicodedata
 import logging
 import re
 from datetime import date, datetime, timedelta
@@ -18,6 +19,43 @@ from app.services.email_recipients import parse_email_list
 USER_ID = 1
 
 logger = logging.getLogger("reminder_engine")
+
+
+def _normalize_obs_text(value: Optional[str]) -> str:
+    if not value:
+        return ""
+
+    text = str(value).strip().upper()
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    text = re.sub(r"\s+", " ", text)
+    return text
+
+
+def _get_observation_text(ar: AccountReceivable) -> str:
+    candidates = [
+        getattr(ar, "observaciones", None),
+        getattr(ar, "obs", None),
+        getattr(ar, "observacion", None),
+    ]
+    for val in candidates:
+        if val and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _should_skip_by_observation(ar: AccountReceivable) -> bool:
+    obs_raw = _get_observation_text(ar)
+    obs = _normalize_obs_text(obs_raw)
+
+    if not obs:
+        return False
+
+    blocked_patterns = [
+        "DEBEMOS PAGAR NOSOTROS",
+    ]
+
+    return any(pattern in obs for pattern in blocked_patterns)
 
 
 def _money(v: Optional[Decimal]) -> str:
@@ -41,21 +79,21 @@ def _get_client_primary_email(c: Optional[Client]) -> Optional[str]:
     if not c:
         return None
 
-    # 1) campo directo primary_email
     primary_email = _safe_str(getattr(c, "primary_email", None))
     if primary_email and "@" in primary_email and "." in primary_email:
         return primary_email.lower()
 
-    # 2) JSON emails.primary
     try:
         if isinstance(c.emails, dict):
             primary = _safe_str(c.emails.get("primary"))
             if primary and "@" in primary and "." in primary:
                 return primary.lower()
     except Exception:
-        logger.exception("[client_email] error leyendo c.emails dict client_id=%s", getattr(c, "id", None))
+        logger.exception(
+            "[client_email] error leyendo c.emails dict client_id=%s",
+            getattr(c, "id", None),
+        )
 
-    # 3) fallback email_raw (primer token válido)
     raw = _safe_str(getattr(c, "email_raw", None))
     if raw:
         parts = re.split(r"[,\n;\t]+", raw)
@@ -138,6 +176,14 @@ def classify(ar: AccountReceivable, tpl: EmailTemplate, today: date) -> Optional
       - OVERDUE: <=0
       - None: no enviar
     """
+    if _should_skip_by_observation(ar):
+        logger.info(
+            "[classify.skip] ar_id=%s motivo=observacion_bloqueada observacion=%s",
+            ar.id,
+            _get_observation_text(ar),
+        )
+        return None
+
     if _is_manual_paid_or_void(ar):
         logger.info(
             "[classify.skip] ar_id=%s motivo=estado_manual_bloqueado estado=%s",
@@ -211,19 +257,38 @@ def _tipo_doc(ar: AccountReceivable) -> str:
     return "FACTURA" if doc_raw[:1].upper() == "F" else "LETRA"
 
 
+def _build_banks_summary(docs: List[AccountReceivable]) -> Tuple[str, str]:
+    counts: Dict[str, int] = {}
+
+    for ar in docs:
+        bank = _safe_str(getattr(ar, "banco", None)) or "SIN BANCO"
+        counts[bank] = counts.get(bank, 0) + 1
+
+    banks_sorted = sorted(counts.items(), key=lambda x: x[0].lower())
+
+    banks_only = ", ".join(bank for bank, _ in banks_sorted) if banks_sorted else "-"
+    banks_with_count = " | ".join(f"{bank} ({qty})" for bank, qty in banks_sorted) if banks_sorted else "-"
+
+    return banks_only, banks_with_count
+
+
 def _build_group_subject(
     tpl: EmailTemplate,
     notif_type: str,
     client_name: str,
     docs_count: int,
     total_saldo: Decimal,
+    banks_only: str,
 ) -> str:
     if notif_type == "SOON":
         base = _safe_str(getattr(tpl, "subjectSoon", None)) or "Aviso: documentos próximos a vencer"
     else:
         base = _safe_str(getattr(tpl, "subjectOverdue", None)) or "Aviso: documentos vencidos"
 
-    return f"{base} | {client_name} | {docs_count} documento(s) | Saldo S/ {_money(total_saldo)}"
+    return (
+        f"{base} | {client_name} | {docs_count} documento(s) | "
+        f"Bancos: {banks_only} | Saldo S/ {_money(total_saldo)}"
+    )
 
 
 def _build_group_body_text(
@@ -259,6 +324,7 @@ def _build_group_body_text(
         )
 
     title = "documentos próximos a vencer" if notif_type == "SOON" else "documentos vencidos"
+    banks_only, banks_with_count = _build_banks_summary(docs_sorted)
 
     lines = [
         f"Hola {client_name},",
@@ -268,6 +334,8 @@ def _build_group_body_text(
         "RESUMEN",
         f"- Cantidad de documentos: {len(docs_sorted)}",
         f"- Saldo total: S/ {_money(total_saldo)}",
+        f"- Bancos involucrados: {banks_only}",
+        f"- Distribución por banco: {banks_with_count}",
         "",
         "DETALLE",
         *rows,
@@ -319,6 +387,7 @@ def _build_group_body_html(
         """
 
     title = "documentos próximos a vencer" if notif_type == "SOON" else "documentos vencidos"
+    banks_only, banks_with_count = _build_banks_summary(docs_sorted)
 
     return f"""
     <div style="font-family:Arial,sans-serif;color:#222;">
@@ -330,6 +399,8 @@ def _build_group_body_html(
       <ul>
         <li>Cantidad de documentos: <b>{len(docs_sorted)}</b></li>
         <li>Saldo total: <b>S/ {_money(total_saldo)}</b></li>
+        <li>Bancos involucrados: <b>{banks_only}</b></li>
+        <li>Distribución por banco: <b>{banks_with_count}</b></li>
       </ul>
 
       <h3>Detalle</h3>
@@ -412,7 +483,6 @@ def run_reminders_once(db: Session) -> Dict[str, int]:
     logger.info("[run] cc_emails=%s", cc_emails)
     logger.info("[run] bcc_emails=%s", bcc_emails)
 
-    # key = (client_id, notif_type)
     grouped: Dict[Tuple[int, str], Dict[str, Any]] = {}
 
     for ar in items:
@@ -522,7 +592,11 @@ def run_reminders_once(db: Session) -> Dict[str, int]:
         to_emails: List[str] = pack["to_emails"]
 
         if not docs:
-            logger.warning("[group.skip] client_id=%s notif_type=%s motivo=sin_docs", _client_id, notif_type)
+            logger.warning(
+                "[group.skip] client_id=%s notif_type=%s motivo=sin_docs",
+                _client_id,
+                notif_type,
+            )
             continue
 
         client_name = _safe_str(client.razon_social) or "Cliente"
@@ -532,13 +606,16 @@ def run_reminders_once(db: Session) -> Dict[str, int]:
             saldo = ar.saldo if ar.saldo is not None else ar.importe or Decimal("0.00")
             total_saldo += Decimal(str(saldo or 0))
 
+        banks_only, banks_with_count = _build_banks_summary(docs)
+
         logger.info(
-            "[group.ready] client_id=%s client_name=%s notif_type=%s docs_count=%s total_saldo=%s to=%s",
+            "[group.ready] client_id=%s client_name=%s notif_type=%s docs_count=%s total_saldo=%s bancos=%s to=%s",
             _client_id,
             client_name,
             notif_type,
             len(docs),
             total_saldo,
+            banks_with_count,
             to_emails,
         )
 
@@ -548,6 +625,7 @@ def run_reminders_once(db: Session) -> Dict[str, int]:
             client_name=client_name,
             docs_count=len(docs),
             total_saldo=total_saldo,
+            banks_only=banks_only,
         )
         body_text = _build_group_body_text(
             tpl=tpl,
@@ -572,13 +650,14 @@ def run_reminders_once(db: Session) -> Dict[str, int]:
 
         for ar in docs:
             logger.info(
-                "[send.doc] client_id=%s notif_type=%s ar_id=%s doc=%s vencimiento=%s saldo=%s",
+                "[send.doc] client_id=%s notif_type=%s ar_id=%s doc=%s vencimiento=%s saldo=%s banco=%s",
                 _client_id,
                 notif_type,
                 ar.id,
                 _doc_label(ar),
                 ar.vencimiento,
                 ar.saldo if ar.saldo is not None else ar.importe,
+                _safe_str(ar.banco) or "-",
             )
 
         try:
@@ -602,7 +681,6 @@ def run_reminders_once(db: Session) -> Dict[str, int]:
                 len(docs),
             )
 
-            # Aunque el correo sea consolidado, seguimos logueando cada documento
             for ar in docs:
                 log = EmailNotificationLog(
                     userId=USER_ID,
@@ -657,8 +735,8 @@ def run_reminders_once(db: Session) -> Dict[str, int]:
 
     return {
         "checked": checked,
-        "sent": sent,          # documentos marcados/logueados
+        "sent": sent,
         "skipped": skipped,
         "errors": errors,
-        "groups": groups_sent, # correos consolidados realmente enviados
+        "groups": groups_sent,
     }
